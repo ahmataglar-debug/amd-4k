@@ -11553,7 +11553,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let input_mode = if crate::DRIVE_MODE_ACTIVE.load(Ordering::Relaxed) {
+            " | [DRIVE: W/S=Gas/Brake A/D=Steer Space=Handbrake | CapsLock/F7]"
+        } else {
+            " | [FOOT | CapsLock/F7=Drive | F8=Cursor]"
+        };
+        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{input_mode}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

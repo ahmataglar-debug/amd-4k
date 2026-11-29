@@ -2422,7 +2422,16 @@ impl State {
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
-        let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        // Keep the full decoration-bake budget (default 1500 ms) during initial
+        // loading/character setup (first 64 bakes), then cap live in-world bakes
+        // to 80 ms per frame so dynamic street/police ped bakes never freeze
+        // active gameplay for 1+ seconds while holding `heap_worker::PASS`.
+        let effective_bake_ms = if EARLY_TEXTURE_PASSES[1].load(Ordering::Relaxed) >= 64 {
+            bake_ms.min(80)
+        } else {
+            bake_ms
+        };
+        let left = effective_bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)

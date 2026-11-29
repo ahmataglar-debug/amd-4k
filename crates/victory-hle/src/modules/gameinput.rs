@@ -21,12 +21,21 @@ use std::time::{Duration, Instant};
 
 static MOUSE_CAMERA_CAPTURED: AtomicBool = AtomicBool::new(false);
 static DRIVE_MODE: AtomicBool = AtomicBool::new(false);
+static DRIVE_STEER_X_BITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static RAW_MOUSE_DX: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static RAW_MOUSE_DY: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static RAW_MOUSE_SEEN: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static LIVE_MOUSE_RX_BITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static LIVE_MOUSE_RY_BITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static BASE_RIGHT_X_BITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static BASE_RIGHT_Y_BITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static MOUSE_CAPTURE_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
@@ -37,9 +46,9 @@ pub(crate) fn mouse_camera_captured() -> bool {
     MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed)
 }
 
-/// Accumulates relative hardware mouse motion received from `WM_INPUT`.
+/// Accumulates relative hardware mouse motion received from our dedicated raw-input thread.
 #[cfg(windows)]
-pub(crate) fn push_raw_mouse_delta(dx: i32, dy: i32) {
+fn push_raw_mouse_delta(dx: i32, dy: i32) {
     RAW_MOUSE_SEEN.store(true, Ordering::Relaxed);
     if MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed) {
         RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
@@ -63,6 +72,9 @@ pub(crate) fn release_mouse_capture() {
     MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
     RAW_MOUSE_DX.store(0, Ordering::Relaxed);
     RAW_MOUSE_DY.store(0, Ordering::Relaxed);
+    LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+    LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+    host::reset_mouse_camera_sampler();
 }
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -229,46 +241,56 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-/// Maps relative mouse motion (`dx`, `dy` counts in one 8 ms poll) into
-/// gamepad right-stick deflection with a responsive power curve, crisp stop
-/// decay (zero floaty drift), and radial GTA VI inner-deadzone lift.
+/// Maps accumulated relative mouse motion `(dx, dy)` over actual title frame
+/// interval `dt_secs` into frame-rate-independent Xbox right-stick deflection
+/// with responsive power curve, crisp stop decay, and radial GTA VI deadzone lift.
 #[cfg(any(windows, test))]
-fn mouse_camera_stick_xy(
+fn mouse_camera_stick_dt(
     prev: (f32, f32),
     dx: i32,
     dy: i32,
+    dt_secs: f32,
     sens_x: f32,
     sens_y: f32,
     invert_y: bool,
 ) -> ((f32, f32), (f32, f32)) {
+    let dt = dt_secs.clamp(0.008, 0.120);
+    // ~1350 raw counts/sec at sens=1.0 reaches full right-stick turn rate,
+    // staying consistent across 10 FPS stutters and 60+ FPS gameplay alike.
+    const FULL_COUNTS_PER_SEC: f32 = 1350.0;
     let map_axis = |delta: f32, sens: f32| -> f32 {
-        let scaled = (delta * 0.045 * sens).clamp(-1.0, 1.0);
-        if scaled == 0.0 {
+        let vel = delta / dt;
+        let norm = (vel * sens / FULL_COUNTS_PER_SEC).clamp(-1.0, 1.0);
+        if norm == 0.0 {
             0.0
         } else {
-            scaled.signum() * scaled.abs().powf(0.78)
+            norm.signum() * norm.abs().powf(0.72)
         }
     };
     let y_sign = if invert_y { 1.0 } else { -1.0 };
     let target_x = map_axis(dx as f32, sens_x);
     let target_y = map_axis(dy as f32 * y_sign, sens_y);
 
+    // Frame-rate-independent exponential smoothing: snappy response while
+    // moving and crisp stop without floaty drift when the mouse halts.
+    let alpha_move = 1.0 - (-dt / 0.016_f32).exp();
+    let alpha_stop = 1.0 - (-dt / 0.010_f32).exp();
     let smooth = |p: f32, t: f32| -> f32 {
         let next = if t != 0.0 {
-            p * 0.25 + t * 0.75
+            p + (t - p) * alpha_move
         } else {
-            p * 0.30
+            p * (1.0 - alpha_stop)
         };
-        if next.abs() < 0.015 { 0.0 } else { next }
+        if next.abs() < 0.012 { 0.0 } else { next }
     };
     let sx = smooth(prev.0, target_x);
     let sy = smooth(prev.1, target_y);
 
     let mag = (sx * sx + sy * sy).sqrt();
-    let out = if mag < 0.015 {
+    let out = if mag < 0.012 {
         (0.0, 0.0)
     } else {
-        const DEADZONE: f32 = 0.16;
+        const DEADZONE: f32 = 0.18;
         let lifted = (DEADZONE + (1.0 - DEADZONE) * mag.min(1.0)).min(1.0);
         let scale = lifted / mag;
         ((sx * scale).clamp(-1.0, 1.0), (sy * scale).clamp(-1.0, 1.0))
@@ -276,12 +298,52 @@ fn mouse_camera_stick_xy(
     ((sx, sy), out)
 }
 
-#[cfg(test)]
-fn mouse_camera_stick(prev: (f32, f32), dx: i32, dy: i32, sens: f32) -> ((f32, f32), (f32, f32)) {
-    mouse_camera_stick_xy(prev, dx, dy, sens, sens, false)
+/// Smooth analog steering ramp for keyboard Driving Mode (`A`/`D` or `Left`/`Right`):
+/// jumps past the steering deadzone immediately on press or counter-steer, ramps to
+/// full lock over ~150 ms for controlled lane corrections, and snaps to 0 on release.
+fn steer_ramp(current: f32, target: f32, dt_secs: f32) -> f32 {
+    if target == 0.0 {
+        return 0.0;
+    }
+    let sign = target.signum();
+    let base = if current * sign <= 0.0 {
+        0.35 * sign
+    } else {
+        current
+    };
+    let step = dt_secs.clamp(0.004, 0.100) * 4.4 * sign;
+    (base + step).clamp(-1.0, 1.0)
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+/// Driving-mode button table (GTA V PC vehicle controls: `Space`=Handbrake `RB`,
+/// `E`=Horn `L3`, `F`=Exit `Y`, `X`=Weapon `X`, `Tab/Q`=Drive-by `LB`, `V`=Camera).
+const DRIVE_BUTTONS: [(u8, u32); 18] = [
+    (0x1B, MENU),           // Esc
+    (b'P', MENU),           // P
+    (b'V', VIEW),           // V (change camera)
+    (b'M', VIEW),           // M
+    (0x0D, A),              // Enter (accept / duck)
+    (0x08, B),              // Backspace
+    (b'R', B),              // R (cinematic camera / back)
+    (b'X', X),              // X (switch drive-by weapon)
+    (b'F', Y),              // F (exit vehicle)
+    (b'Y', Y),              // Y
+    (0x26, UP),             // Arrow Up (phone)
+    (0x28, DOWN),           // Arrow Down
+    (b'G', RIGHT),          // G (headlights / context)
+    (0x09, LEFT_SHOULDER),  // Tab (drive-by / wheel)
+    (b'Q', LEFT_SHOULDER),  // Q
+    (0x20, RIGHT_SHOULDER), // Space (handbrake / drift)
+    (b'E', LEFT_STICK),     // E (horn)
+    (b'B', RIGHT_STICK),    // B (look behind)
+];
+
+fn fallback_for_mode(
+    keys: &[KeyState],
+    drive: bool,
+    prev_steer_x: f32,
+    dt_secs: f32,
+) -> (PadState, f32) {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -289,6 +351,34 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    if drive {
+        let steer_right = if on(b'D') != 0.0 || on(0x27) != 0.0 { 1.0 } else { 0.0 };
+        let steer_left = if on(b'A') != 0.0 || on(0x25) != 0.0 { 1.0 } else { 0.0 };
+        let steer_x = steer_ramp(prev_steer_x, steer_right - steer_left, dt_secs);
+        // LShift / LCtrl control bike lean & aircraft/boat pitch without fighting A/D steering.
+        let pitch_y = on(0xA0) - on(0xA2);
+        let mut buttons = DRIVE_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0)
+            .fold(0, |all, (_, bit)| all | bit);
+        if on(b'H') != 0.0 {
+            buttons |= RIGHT_STICK;
+        }
+        let left_trigger = if on(b'S') != 0.0 || on(b'Z') != 0.0 { 1.0 } else { 0.0 };
+        let right_trigger = if on(b'W') != 0.0 || on(b'C') != 0.0 { 1.0 } else { 0.0 };
+        return (
+            PadState {
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_x: steer_x,
+                left_y: pitch_y,
+                right_x: on(b'L') - on(b'J'),
+                right_y: on(b'I') - on(b'K'),
+            },
+            steer_x,
+        );
+    }
     let walk_scale = if on(0xA4) != 0.0 { 0.45 } else { 1.0 };
     let mut left_x = on(b'D') - on(b'A');
     let mut left_y = on(b'W') - on(b'S');
@@ -299,21 +389,29 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
     left_x *= walk_scale;
     left_y *= walk_scale;
+    (
+        PadState {
+            buttons: FALLBACK_BUTTONS
+                .iter()
+                .filter(|(vk, _)| on(*vk) != 0.0)
+                .fold(0, |all, (_, bit)| all | bit),
+            left_trigger: on(b'Z'),
+            right_trigger: on(b'C'),
+            left_x,
+            left_y,
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
+        },
+        0.0,
+    )
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
     let drive = DRIVE_MODE.load(Ordering::Relaxed);
-    let left_trigger = if drive && on(b'S') != 0.0 { 1.0 } else { on(b'Z') };
-    let right_trigger = if drive && on(b'W') != 0.0 { 1.0 } else { on(b'C') };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger,
-        right_trigger,
-        left_x,
-        left_y,
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+    let prev = f32::from_bits(DRIVE_STEER_X_BITS.load(Ordering::Relaxed));
+    let (pad, next_steer) = fallback_for_mode(keys, drive, prev, POLL.as_secs_f32());
+    DRIVE_STEER_X_BITS.store(next_steer.to_bits(), Ordering::Relaxed);
+    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -611,10 +709,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, mouse_pad) = {
+        let (pads, keys, mouse_pad, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse(), source.mouse_pad())
+            let keys = source.keys();
+            // Run `mouse_pad()` before `mouse()` so auto-capture engages on the first
+            // focused poll without briefly blinking device=6 (MOUSE) connected→disconnected.
+            let mouse_pad = source.mouse_pad();
+            let mouse = source.mouse();
+            (pads, keys, mouse_pad, mouse)
         };
         let events = self
             .state()
@@ -670,12 +773,24 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
-        let stand_in = merged(fallback(&keys), mouse_pad);
+        let kb_pad = fallback(&keys);
+        let stand_in = merged(kb_pad, mouse_pad);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(stand_in, merged);
+            let non_mouse = pads.into_iter().flatten().fold(kb_pad, merged);
+            #[cfg(windows)]
+            {
+                BASE_RIGHT_X_BITS.store(non_mouse.right_x.to_bits(), Ordering::Relaxed);
+                BASE_RIGHT_Y_BITS.store(non_mouse.right_y.to_bits(), Ordering::Relaxed);
+            }
+            let pad = merged(non_mouse, mouse_pad);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
+        }
+        #[cfg(windows)]
+        {
+            BASE_RIGHT_X_BITS.store(kb_pad.right_x.to_bits(), Ordering::Relaxed);
+            BASE_RIGHT_Y_BITS.store(kb_pad.right_y.to_bits(), Ordering::Relaxed);
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
@@ -819,7 +934,46 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    // Drain accumulated raw mouse movement on the title's actual frame read
+    // (rate-limited to >=10 ms so multiple reads in the same frame share one
+    // smooth velocity sample) and push a fresh GameInput reading with a new
+    // sequence number & timestamp so mouse-only camera turns are never skipped.
+    #[cfg(windows)]
+    let sampled_mouse = if kind & GAMEPAD_KIND != 0 && MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed)
+    {
+        host::sample_mouse_camera_on_read()
+    } else {
+        None
+    };
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut state = hub.state();
+    #[cfg(windows)]
+    if let Some((rx, ry)) = sampled_mouse
+        && state.slots[FALLBACK].connected
+        && let Some(prev_pad) = state.slots[FALLBACK]
+            .history
+            .back()
+            .and_then(|r| match r.value {
+                Value::Pad(p) => Some(p),
+                _ => None,
+            })
+    {
+        let base_rx = f32::from_bits(BASE_RIGHT_X_BITS.load(Ordering::Relaxed));
+        let base_ry = f32::from_bits(BASE_RIGHT_Y_BITS.load(Ordering::Relaxed));
+        let mut next = prev_pad;
+        next.right_x = if rx.abs() > base_rx.abs() { rx } else { base_rx };
+        next.right_y = if ry.abs() > base_ry.abs() { ry } else { base_ry };
+        if next != prev_pad {
+            let mut ignored = Vec::new();
+            state.update(
+                &hub.devices,
+                FALLBACK,
+                Some(Value::Pad(next)),
+                now(),
+                &mut ignored,
+            );
+        }
+    }
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1320,11 +1474,13 @@ pub(crate) fn module() -> HleModule {
 /// Host input: XInput pads, and keyboard and mouse while our process has focus.
 #[cfg(windows)]
 mod host {
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Input as raw_input;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F7, VK_F8, VK_LBUTTON,
         VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
@@ -1338,14 +1494,210 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        SetCursorPos,
+        ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC, GetClientRect,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG,
+        SetCursorPos, SetWindowLongPtrW, WM_INPUT,
     };
+    use windows_sys::core::w;
 
     use super::*;
 
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+    const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x01;
+    const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+    const VK_CAPSLOCK: i32 = 0x14;
+
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+
+    /// Minimum interval between draining accumulated raw mouse counts on title
+    /// `GetCurrentReading` calls so multiple reads in the same rendered frame
+    /// observe identical right-stick velocity without double-draining.
+    const MIN_MOUSE_SAMPLE_DT: Duration = Duration::from_millis(10);
+
+    struct MouseCameraSampler {
+        last: Option<Instant>,
+        stick: (f32, f32),
+    }
+
+    static MOUSE_SAMPLER: Mutex<MouseCameraSampler> = Mutex::new(MouseCameraSampler {
+        last: None,
+        stick: (0.0, 0.0),
+    });
+
+    fn mouse_sens_x() -> f32 {
+        static SENS: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_SENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+        });
+        *SENS
+    }
+
+    fn mouse_sens_y() -> f32 {
+        static SENS_Y: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_SENS_Y")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(mouse_sens_x() * 0.85)
+        });
+        *SENS_Y
+    }
+
+    fn mouse_invert_y() -> bool {
+        static INVERT_Y: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1")
+        });
+        *INVERT_Y
+    }
+
+    pub(super) fn reset_mouse_camera_sampler() {
+        let mut s = lock(&MOUSE_SAMPLER);
+        s.last = None;
+        s.stick = (0.0, 0.0);
+    }
+
+    /// Drains hardware raw mouse deltas on the title's actual frame read,
+    /// computing frame-rate-independent right-stick velocity so low-FPS or
+    /// stuttered frames never decay mouse motion to zero between reads.
+    /// Returns `Some((right_x, right_y))` when a new frame sample was taken.
+    pub(super) fn sample_mouse_camera_on_read() -> Option<(f32, f32)> {
+        let mut s = lock(&MOUSE_SAMPLER);
+        let now = Instant::now();
+        if s.last
+            .is_some_and(|prev| now.duration_since(prev) < MIN_MOUSE_SAMPLE_DT)
+        {
+            return None;
+        }
+        let dt = s
+            .last
+            .map_or(0.016_f32, |prev| now.duration_since(prev).as_secs_f32());
+        s.last = Some(now);
+        let dx = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
+        let dy = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
+        let (next_state, (rx, ry)) = mouse_camera_stick_dt(
+            s.stick,
+            dx,
+            dy,
+            dt,
+            mouse_sens_x(),
+            mouse_sens_y(),
+            mouse_invert_y(),
+        );
+        s.stick = next_state;
+        LIVE_MOUSE_RX_BITS.store(rx.to_bits(), Ordering::Relaxed);
+        LIVE_MOUSE_RY_BITS.store(ry.to_bits(), Ordering::Relaxed);
+        Some((rx, ry))
+    }
+
+    extern "system" fn raw_mouse_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_INPUT {
+            let mut size = std::mem::size_of::<raw_input::RAWINPUT>() as u32;
+            let header_size = std::mem::size_of::<raw_input::RAWINPUTHEADER>() as u32;
+            // SAFETY: `RAWINPUT` is a plain Win32 C struct filled by `GetRawInputData`.
+            let mut raw: raw_input::RAWINPUT = unsafe { std::mem::zeroed() };
+            // SAFETY: valid `HRAWINPUT` handle from `WM_INPUT` and properly sized buffer.
+            let got = unsafe {
+                raw_input::GetRawInputData(
+                    lparam as raw_input::HRAWINPUT,
+                    raw_input::RID_INPUT,
+                    (&raw mut raw).cast(),
+                    &mut size,
+                    header_size,
+                )
+            };
+            if got != u32::MAX && raw.header.dwType == raw_input::RIM_TYPEMOUSE {
+                // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union field.
+                let mouse = unsafe { raw.data.mouse };
+                if (mouse.usFlags & RAW_MOUSE_MOVE_ABSOLUTE) == 0
+                    && (mouse.lLastX != 0 || mouse.lLastY != 0)
+                {
+                    push_raw_mouse_delta(mouse.lLastX, mouse.lLastY);
+                }
+            }
+            return 0;
+        }
+        // SAFETY: standard default message processing for our message-only window.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// Starts a dedicated message-only `HWND_MESSAGE` thread receiving hardware
+    /// `WM_INPUT` mouse packets independently of the title's render/window thread
+    /// so frame hitches never stall or bunch up mouse camera deltas.
+    fn ensure_raw_mouse_thread() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-rawmouse".into())
+                .spawn(|| {
+                    let null = std::ptr::null_mut();
+                    let hwnd_message = (-3isize) as HWND;
+                    // SAFETY: creates a private message-only `"STATIC"` window on this
+                    // dedicated thread and registers it for raw mouse input.
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            0,
+                            w!("STATIC"),
+                            w!("victory-rawmouse"),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            hwnd_message,
+                            null,
+                            null,
+                            std::ptr::null(),
+                        )
+                    };
+                    if hwnd.is_null() {
+                        tracing::warn!("dedicated raw-mouse message window failed; falling back to cursor polling");
+                        return;
+                    }
+                    // SAFETY: window owned by this thread; `raw_mouse_wndproc` is valid for process life.
+                    unsafe {
+                        SetWindowLongPtrW(
+                            hwnd,
+                            GWLP_WNDPROC,
+                            raw_mouse_wndproc as *const () as isize,
+                        );
+                    }
+                    let device = raw_input::RAWINPUTDEVICE {
+                        usUsagePage: HID_USAGE_PAGE_GENERIC,
+                        usUsage: HID_USAGE_GENERIC_MOUSE,
+                        dwFlags: RIDEV_INPUTSINK,
+                        hwndTarget: hwnd,
+                    };
+                    // SAFETY: valid `RAWINPUTDEVICE` pointing at our thread's message window.
+                    let ok = unsafe {
+                        raw_input::RegisterRawInputDevices(
+                            &device,
+                            1,
+                            std::mem::size_of::<raw_input::RAWINPUTDEVICE>() as u32,
+                        )
+                    };
+                    if ok == 0 {
+                        tracing::warn!("RegisterRawInputDevices failed on raw-mouse thread");
+                        return;
+                    }
+                    // SAFETY: plain Win32 message loop for our dedicated thread's message window.
+                    let mut msg: MSG = unsafe { std::mem::zeroed() };
+                    while unsafe { GetMessageW(&mut msg, null, 0, 0) } > 0 {
+                        // SAFETY: `msg` was initialized by `GetMessageW`.
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                });
+        });
+    }
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -1390,10 +1742,10 @@ mod host {
         user_unlocked: bool,
         toggle_held: bool,
         drive_toggle_held: bool,
-        camera_stick: (f32, f32),
+        clipped_bounds: Option<[i32; 4]>,
     }
 
-    fn clip_to_window(window: HWND) -> Option<POINT> {
+    fn window_screen_rect(window: HWND) -> Option<(RECT, POINT)> {
         let mut rect = RECT::default();
         // SAFETY: local output struct for the focused window.
         if unsafe { GetClientRect(window, &mut rect) } == 0 || rect.right <= 0 || rect.bottom <= 0 {
@@ -1411,12 +1763,13 @@ mod host {
             right: br.x,
             bottom: br.y,
         };
-        // SAFETY: valid screen-space rectangle inside our focused window.
-        let _ = unsafe { ClipCursor(&screen) };
-        Some(POINT {
-            x: (tl.x + br.x) / 2,
-            y: (tl.y + br.y) / 2,
-        })
+        Some((
+            screen,
+            POINT {
+                x: (tl.x + br.x) / 2,
+                y: (tl.y + br.y) / 2,
+            },
+        ))
     }
 
     fn unclip_cursor() {
@@ -1523,60 +1876,61 @@ mod host {
             static AUTO_CAPTURE: LazyLock<bool> = LazyLock::new(|| {
                 std::env::var_os("VICTORY_MOUSE_AUTO_CAPTURE").is_none_or(|v| v != "0")
             });
-            static SENS: LazyLock<f32> = LazyLock::new(|| {
-                std::env::var("VICTORY_MOUSE_SENS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(1.0)
-            });
-            static SENS_Y: LazyLock<f32> = LazyLock::new(|| {
-                std::env::var("VICTORY_MOUSE_SENS_Y")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(*SENS * 0.85)
-            });
-            static INVERT_Y: LazyLock<bool> = LazyLock::new(|| {
-                std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1")
-            });
             if !*ENABLED {
                 return PadState::default();
             }
+            ensure_raw_mouse_thread();
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
             let focused = if menu_open { None } else { focused_window() };
             let release_req = MOUSE_RELEASE_REQUESTED.swap(false, Ordering::Relaxed);
             let Some(window) = focused else {
-                if self.camera_captured || release_req {
+                if self.camera_captured {
                     self.camera_captured = false;
+                    self.clipped_bounds = None;
                     MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
                     unclip_cursor();
                     RAW_MOUSE_DX.store(0, Ordering::Relaxed);
                     RAW_MOUSE_DY.store(0, Ordering::Relaxed);
+                    LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+                    LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+                    reset_mouse_camera_sampler();
                     tracing::info!(
                         menu_open,
                         "mouse camera capture released (window lost focus or menu opened)"
                     );
+                } else if release_req {
+                    self.clipped_bounds = None;
+                    unclip_cursor();
                 }
                 self.toggle_held = false;
                 self.drive_toggle_held = false;
-                self.camera_stick = (0.0, 0.0);
                 return PadState::default();
             };
             if release_req && self.camera_captured {
                 self.camera_captured = false;
+                self.clipped_bounds = None;
                 MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
                 unclip_cursor();
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
                 RAW_MOUSE_DY.store(0, Ordering::Relaxed);
-                self.camera_stick = (0.0, 0.0);
+                LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+                LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+                reset_mouse_camera_sampler();
             }
-            // F7 toggles PC driving mode (W=RT gas, S=LT brake/reverse).
-            // SAFETY: plain key-state query.
-            let drive_down = unsafe { GetAsyncKeyState(i32::from(VK_F7)) } < 0;
+            // CapsLock or F7 toggles GTA V PC driving mode (W=Gas RT, S=Brake/Rev LT,
+            // A/D + Left/Right=Smooth Steer, Space=Handbrake RB, E=Horn L3, LMB=Drive-by LB).
+            // SAFETY: plain key-state queries.
+            let drive_down = unsafe {
+                GetAsyncKeyState(i32::from(VK_F7)) < 0 || GetAsyncKeyState(VK_CAPSLOCK) < 0
+            };
             if drive_down && !self.drive_toggle_held {
                 let on = !DRIVE_MODE.fetch_xor(true, Ordering::Relaxed);
-                tracing::info!(driving_mode = on, "PC driving mode (W=RT, S=LT) toggled (F7)");
+                victory_gpu::DRIVE_MODE_ACTIVE.store(on, Ordering::Relaxed);
+                DRIVE_STEER_X_BITS.store(0, Ordering::Relaxed);
+                tracing::info!(
+                    driving_mode = on,
+                    "PC driving mode (W=Gas, S=Brake/Rev, A/D=Steer, Space=Handbrake, LMB=Drive-by) toggled (CapsLock / F7)"
+                );
             }
             self.drive_toggle_held = drive_down;
 
@@ -1593,19 +1947,27 @@ mod host {
                 MOUSE_CAPTURE_REQUESTED.store(false, Ordering::Relaxed);
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
                 RAW_MOUSE_DY.store(0, Ordering::Relaxed);
-                self.camera_stick = (0.0, 0.0);
+                LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+                LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+                reset_mouse_camera_sampler();
                 tracing::info!(
                     captured = self.camera_captured,
                     "mouse camera to right stick toggled (F8 / Middle Click)"
                 );
                 if self.camera_captured {
-                    if let Some(center) = clip_to_window(window) {
-                        // SAFETY: center point inside our focused window.
-                        let _ = unsafe { SetCursorPos(center.x, center.y) };
+                    if let Some((screen, center)) = window_screen_rect(window) {
+                        // SAFETY: valid screen-space rectangle & center point inside our focused window.
+                        unsafe {
+                            let _ = ClipCursor(&screen);
+                            let _ = SetCursorPos(center.x, center.y);
+                        }
+                        self.clipped_bounds =
+                            Some([screen.left, screen.top, screen.right, screen.bottom]);
                     }
                     self.toggle_held = true;
                     return PadState::default();
                 }
+                self.clipped_bounds = None;
                 unclip_cursor();
             }
             self.toggle_held = toggle_down;
@@ -1618,10 +1980,17 @@ mod host {
                 MOUSE_CAMERA_CAPTURED.store(true, Ordering::Relaxed);
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
                 RAW_MOUSE_DY.store(0, Ordering::Relaxed);
-                self.camera_stick = (0.0, 0.0);
-                if let Some(center) = clip_to_window(window) {
-                    // SAFETY: center point inside our focused window.
-                    let _ = unsafe { SetCursorPos(center.x, center.y) };
+                LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+                LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+                reset_mouse_camera_sampler();
+                if let Some((screen, center)) = window_screen_rect(window) {
+                    // SAFETY: valid screen-space rectangle & center point inside our focused window.
+                    unsafe {
+                        let _ = ClipCursor(&screen);
+                        let _ = SetCursorPos(center.x, center.y);
+                    }
+                    self.clipped_bounds =
+                        Some([screen.left, screen.top, screen.right, screen.bottom]);
                 }
                 tracing::info!(
                     clicked,
@@ -1630,54 +1999,67 @@ mod host {
                 return PadState::default();
             }
             if !self.camera_captured {
-                self.camera_stick = (0.0, 0.0);
                 return PadState::default();
             }
             // SAFETY: plain foreground window check.
             if unsafe { GetForegroundWindow() != window } {
                 self.camera_captured = false;
+                self.clipped_bounds = None;
                 MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
+                LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+                LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+                reset_mouse_camera_sampler();
                 unclip_cursor();
-                self.camera_stick = (0.0, 0.0);
                 return PadState::default();
             }
-            let Some(center) = clip_to_window(window) else {
-                self.camera_stick = (0.0, 0.0);
+            let Some((screen, center)) = window_screen_rect(window) else {
                 return PadState::default();
             };
-            let (dx, dy) = if RAW_MOUSE_SEEN.load(Ordering::Relaxed) {
-                let dx = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
-                let dy = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    // Keep the hidden cursor centered inside the game window so
-                    // clicks never escape the client area.
-                    // SAFETY: center point inside our focused window.
-                    let _ = unsafe { SetCursorPos(center.x, center.y) };
-                }
-                (dx, dy)
-            } else {
+            let bounds = [screen.left, screen.top, screen.right, screen.bottom];
+            if self.clipped_bounds != Some(bounds) {
+                // SAFETY: valid screen-space rectangle inside our focused window.
+                let _ = unsafe { ClipCursor(&screen) };
+                self.clipped_bounds = Some(bounds);
+            }
+            if RAW_MOUSE_SEEN.load(Ordering::Relaxed) {
+                // Re-center the hidden cursor only when it approaches the client edge
+                // rather than calling SetCursorPos 125 times/sec from a worker thread.
                 let mut point = POINT::default();
                 // SAFETY: local output struct.
-                if unsafe { GetCursorPos(&mut point) } == 0 {
-                    self.camera_stick = (0.0, 0.0);
-                    return PadState::default();
+                if unsafe { GetCursorPos(&mut point) } != 0 {
+                    let mx = ((screen.right - screen.left) / 4).min(80);
+                    let my = ((screen.bottom - screen.top) / 4).min(80);
+                    if point.x <= screen.left + mx
+                        || point.x >= screen.right - mx
+                        || point.y <= screen.top + my
+                        || point.y >= screen.bottom - my
+                    {
+                        // SAFETY: center point inside our focused window.
+                        let _ = unsafe { SetCursorPos(center.x, center.y) };
+                    }
                 }
-                let dx = point.x - center.x;
-                let dy = point.y - center.y;
-                if dx != 0 || dy != 0 {
-                    // SAFETY: re-center cursor inside the focused game window.
-                    let _ = unsafe { SetCursorPos(center.x, center.y) };
+            } else {
+                // Fallback if Raw Input registration failed: feed cursor deltas into
+                // the same frame-dt accumulator drained on title reads.
+                let mut point = POINT::default();
+                // SAFETY: local output struct.
+                if unsafe { GetCursorPos(&mut point) } != 0 {
+                    let dx = point.x - center.x;
+                    let dy = point.y - center.y;
+                    if dx != 0 || dy != 0 {
+                        RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+                        RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+                        // SAFETY: re-center cursor inside the focused game window.
+                        let _ = unsafe { SetCursorPos(center.x, center.y) };
+                    }
                 }
-                (dx, dy)
-            };
-            let (next_state, (right_x, right_y)) =
-                mouse_camera_stick_xy(self.camera_stick, dx, dy, *SENS, *SENS_Y, *INVERT_Y);
-            self.camera_stick = next_state;
+            }
             // SAFETY: plain key-state queries.
             let lmb = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
             let rmb = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON)) } < 0;
             let xb1 = unsafe { GetAsyncKeyState(i32::from(VK_XBUTTON1)) } < 0;
             let xb2 = unsafe { GetAsyncKeyState(i32::from(VK_XBUTTON2)) } < 0;
+            let drive = DRIVE_MODE.load(Ordering::Relaxed);
             let mut buttons = 0;
             if xb1 {
                 buttons |= RIGHT_SHOULDER;
@@ -1685,12 +2067,16 @@ mod host {
             if xb2 {
                 buttons |= B;
             }
+            if drive && lmb {
+                // In Driving Mode, LMB fires drive-by weapons (LB) so it never fights W=RT gas.
+                buttons |= LEFT_SHOULDER;
+            }
             PadState {
                 buttons,
                 left_trigger: if rmb { 1.0 } else { 0.0 },
-                right_trigger: if lmb { 1.0 } else { 0.0 },
-                right_x,
-                right_y,
+                right_trigger: if !drive && lmb { 1.0 } else { 0.0 },
+                right_x: f32::from_bits(LIVE_MOUSE_RX_BITS.load(Ordering::Relaxed)),
+                right_y: f32::from_bits(LIVE_MOUSE_RY_BITS.load(Ordering::Relaxed)),
                 ..Default::default()
             }
         }
@@ -2222,16 +2608,44 @@ mod tests {
 
     #[test]
     fn mouse_camera_stick_lifts_deadzone_and_decays_to_zero() {
-        let (st, (rx, ry)) = mouse_camera_stick((0.0, 0.0), 10, -5, 1.0);
-        assert!(rx > 0.14 && rx <= 1.0);
-        assert!(ry > 0.14 && ry <= 1.0);
-        let mut cur = st;
-        let mut out = (rx, ry);
-        for _ in 0..12 {
-            let (n, o) = mouse_camera_stick(cur, 0, 0, 1.0);
+        // Steady 500 counts/sec across 60 FPS (16 ms) and 20 FPS (50 ms) produces
+        // consistent deadzone-lifted turn velocity instead of decaying to zero.
+        let (st60, (rx60, ry60)) = mouse_camera_stick_dt((0.0, 0.0), 8, -4, 0.016, 1.0, 1.0, false);
+        let (st20, (rx20, ry20)) = mouse_camera_stick_dt((0.0, 0.0), 25, -12, 0.050, 1.0, 1.0, false);
+        assert!(rx60 > 0.18 && rx60 <= 1.0);
+        assert!(ry60 > 0.18 && ry60 <= 1.0);
+        assert!(rx20 > 0.18 && rx20 <= 1.0);
+        assert!(ry20 > 0.18 && ry20 <= 1.0);
+        let mut cur = st60;
+        let mut out = (rx60, ry60);
+        for _ in 0..8 {
+            let (n, o) = mouse_camera_stick_dt(cur, 0, 0, 0.016, 1.0, 1.0, false);
             cur = n;
             out = o;
         }
         assert_eq!(out, (0.0, 0.0));
+        let (_, stop20) = mouse_camera_stick_dt(st20, 0, 0, 0.050, 1.0, 1.0, false);
+        assert_eq!(stop20, (0.0, 0.0));
+    }
+
+    #[test]
+    fn driving_mode_maps_wasd_arrows_handbrake_and_ramps_steering() {
+        let keys = vec![key(b'W'), key(b'D'), key(0x20), key(b'E')];
+        let (p1, s1) = fallback_for_mode(&keys, true, 0.0, 0.016);
+        assert_eq!(p1.right_trigger, 1.0);
+        assert_eq!(p1.left_trigger, 0.0);
+        assert_eq!(p1.left_y, 0.0);
+        assert!(p1.left_x >= 0.35 && p1.left_x < 1.0);
+        assert_eq!(p1.buttons, RIGHT_SHOULDER | LEFT_STICK);
+        let (p2, _) = fallback_for_mode(&keys, true, s1, 0.150);
+        assert_eq!(p2.left_x, 1.0);
+        // Arrow Left counter-steers immediately past center.
+        let left_arrow = vec![key(0x25), key(b'S')];
+        let (p3, _) = fallback_for_mode(&left_arrow, true, p2.left_x, 0.016);
+        assert!(p3.left_x <= -0.35);
+        assert_eq!(p3.left_trigger, 1.0);
+        // Releasing steering snaps back to center.
+        let (p4, _) = fallback_for_mode(&[], true, p3.left_x, 0.016);
+        assert_eq!(p4.left_x, 0.0);
     }
 }

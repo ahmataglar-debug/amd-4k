@@ -46,6 +46,9 @@ mod host;
 /// True while the in-game F1 AMD settings overlay is open so HLE keyboard
 /// input does not leak into the title.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while PC keyboard driving mode (`W=RT`, `S=LT`, `A/D=steer`, `Space=RB`)
+/// is active so the window caption can display the active control layout.
+pub static DRIVE_MODE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

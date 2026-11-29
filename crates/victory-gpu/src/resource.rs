@@ -2166,12 +2166,11 @@ pub(crate) fn let_go_idle() {
     if most == 0 {
         return;
     }
-    // Cap each sweep so inline evictions never stall frame submission; when
-    // running asynchronously on `victory-sweep` under severe VRAM overflow
-    // (>= 95%), allow up to 64 ms so spikes drain within 1-2 seconds.
+    // Cap each sweep so evictions never hold the global `TEXTURES` lock for
+    // tens or hundreds of milliseconds (blocking title/heap texture lookups).
     const MAX_SWEEP_US: u64 = 4_000;
-    const MAX_SWEEP_EMERGENCY_US: u64 = 16_000;
-    const MAX_SWEEP_ASYNC_EMERGENCY_US: u64 = 64_000;
+    const MAX_SWEEP_EMERGENCY_US: u64 = 8_000;
+    const MAX_SWEEP_ASYNC_EMERGENCY_US: u64 = 12_000;
     let used_pct = match memory {
         Some([budget, used, ..]) if budget > 0 => ((u128::from(used) * 100) / u128::from(budget)) as u64,
         _ => 0,
@@ -2187,11 +2186,25 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut to_retire = Vec::new();
     let all = textures();
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first (time-bounded rolling scan so huge
+    // 100k+ texture tables never stall title threads waiting on `TEXTURES`).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        static BY_AGE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let start = BY_AGE_FROM.load(Relaxed);
+        let mut scanned = 0usize;
+        let mut cut_at = 0usize;
+        for &at in all.range(start..) {
+            if (scanned & 2047) == 0
+                && scanned > 0
+                && began.elapsed().as_micros() as u64 >= max_sweep_us / 2
+            {
+                cut_at = at;
+                break;
+            }
+            scanned += 1;
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2199,6 +2212,7 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
+        BY_AGE_FROM.store(cut_at, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -2264,11 +2278,15 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
             if began.elapsed().as_micros() as u64 >= max_sweep_us {
                 break;
             }
         }
+    }
+    drop(all);
+    for host in to_retire {
+        crate::host::retire(host);
     }
     let elapsed_us = began.elapsed().as_micros() as u64;
     SWEPT_US[0].fetch_add(1, Relaxed);

@@ -270,17 +270,17 @@ fn worker() {
                 }
             }
         };
-        let started = std::time::Instant::now();
         {
             let _span = crate::timeline::span("victory-heap: texture pass");
             let _pass = lock(&PASS);
+            let started = std::time::Instant::now();
             let heap = heap.heap();
             if let Some(host) = heap.host() {
                 let mut batch = Batch::new(heap);
                 crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
             }
+            STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         }
-        STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         // Whoever wants the pass now has it first.
         while make_way() {
             std::thread::yield_now();

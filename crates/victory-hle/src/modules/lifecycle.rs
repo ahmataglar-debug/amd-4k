@@ -15,13 +15,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-use windows_sys::Win32::UI::Input as raw_input;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
-
-const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
-const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
-const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x01;
 
 use crate::{HleModule, hle_export};
 
@@ -231,8 +226,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's and registers raw mouse input
-/// for smooth Windows PC mouse-to-Xbox-right-stick camera control.
+/// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -243,17 +237,6 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
-        let mouse = raw_input::RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_GENERIC,
-            usUsage: HID_USAGE_GENERIC_MOUSE,
-            dwFlags: 0,
-            hwndTarget: hwnd,
-        };
-        let _ = raw_input::RegisterRawInputDevices(
-            &mouse,
-            1,
-            std::mem::size_of::<raw_input::RAWINPUTDEVICE>() as u32,
-        );
     }
 }
 
@@ -280,33 +263,6 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
-    }
-    // Accumulate hardware relative mouse deltas from WM_INPUT (no Windows
-    // pointer acceleration, no DPI clamping, no SetCursorPos feedback loop).
-    if message == wm::WM_INPUT {
-        let mut size = std::mem::size_of::<raw_input::RAWINPUT>() as u32;
-        let header_size = std::mem::size_of::<raw_input::RAWINPUTHEADER>() as u32;
-        // SAFETY: `RAWINPUT` is a plain Win32 C struct initialized by `GetRawInputData`.
-        let mut raw: raw_input::RAWINPUT = unsafe { std::mem::zeroed() };
-        // SAFETY: valid `HRAWINPUT` handle from `WM_INPUT` and properly sized buffer.
-        let got = unsafe {
-            raw_input::GetRawInputData(
-                lparam as raw_input::HRAWINPUT,
-                raw_input::RID_INPUT,
-                (&raw mut raw).cast(),
-                &mut size,
-                header_size,
-            )
-        };
-        if got != u32::MAX && raw.header.dwType == raw_input::RIM_TYPEMOUSE {
-            // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union field.
-            let mouse = unsafe { raw.data.mouse };
-            if (mouse.usFlags & RAW_MOUSE_MOVE_ABSOLUTE) == 0
-                && (mouse.lLastX != 0 || mouse.lLastY != 0)
-            {
-                super::gameinput::push_raw_mouse_delta(mouse.lLastX, mouse.lLastY);
-            }
-        }
     }
     // Clicking inside the game client area automatically locks mouse camera.
     if message == wm::WM_LBUTTONDOWN && !super::gameinput::mouse_camera_captured() {

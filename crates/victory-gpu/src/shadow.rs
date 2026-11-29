@@ -575,9 +575,10 @@ static POOL_MISS_SIZE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `SPARE_SHARED` drop/trim lifecycle counters: `[returned, skipped_refcount_gt1, trimmed]`.
 static POOL_DROP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Cap individual buffers parked in `SPARE_SHARED` at 1 MiB so rare multi-MB
-/// windows/shadows never hog pool capacity and evict hot 64 KiB `exact` spares.
-const MAX_SPARE_SHARED_ITEM: u64 = 1 << 20;
+/// Cap individual buffers parked in `SPARE_SHARED` at 4 MiB so common 2–4 MiB
+/// transient shadows are recycled without letting huge outliers hog capacity
+/// (`SparePool::trim_to` always evicts largest buckets first, protecting 64 KiB spares).
+const MAX_SPARE_SHARED_ITEM: u64 = 4 << 20;
 
 #[inline]
 fn note_shared_miss(size: u64) {
@@ -612,10 +613,15 @@ fn shared_pool_limit() -> u64 {
         return 0;
     }
     if let Some(custom) = configured_shadow_pool_bytes() {
+        let (crit_cap, press_cap) = if crate::residency::small_host_ram() {
+            (64 << 20, 128 << 20)
+        } else {
+            (128 << 20, 384 << 20)
+        };
         return if crate::residency::critical_commit() {
-            custom.min(96 << 20)
+            custom.min(crit_cap)
         } else if crate::residency::pressured() {
-            custom.min(256 << 20)
+            custom.min(press_cap)
         } else {
             custom
         };
@@ -624,18 +630,18 @@ fn shared_pool_limit() -> u64 {
         if crate::residency::small_host_ram() {
             32 << 20
         } else {
-            96 << 20
+            128 << 20
         }
     } else if crate::residency::pressured() {
         if crate::residency::small_host_ram() {
             96 << 20
         } else {
-            256 << 20
+            384 << 20
         }
     } else if crate::residency::small_host_ram() {
         96 << 20
     } else {
-        384 << 20
+        512 << 20
     }
 }
 
@@ -643,10 +649,19 @@ fn vram_pool_limit(default_bytes: u64) -> u64 {
     if !shadow_pool_on() {
         return 0;
     }
-    let tight = host()
-        .and_then(|h| h.video_memory())
-        .is_some_and(|[budget, used, ..]| used.saturating_mul(100) >= budget.saturating_mul(86));
-    if tight { 0 } else { default_bytes }
+    match host().and_then(|h| h.video_memory()) {
+        Some([budget, used, ..]) if budget > 0 => {
+            let pct = used.saturating_mul(100) / budget;
+            if pct >= 93 {
+                0
+            } else if pct >= 88 {
+                default_bytes / 2
+            } else {
+                default_bytes
+            }
+        }
+        _ => default_bytes,
+    }
 }
 
 fn take_shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {

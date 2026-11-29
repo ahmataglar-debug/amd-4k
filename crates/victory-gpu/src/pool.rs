@@ -834,9 +834,11 @@ pub(crate) unsafe fn texture(
     }
     GATE_DEFERRED.set(false);
     let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let gate_pct = crate::livecfg::get_u64(crate::livecfg::Key::TextureRoomPct)
+        .map_or(92, |p| p.saturating_add(10).clamp(80, 96));
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        if gate() && speculative && !raw_vram_fits_block(96) {
+        if gate() && speculative && !raw_vram_fits_block(gate_pct) {
             GATE_DEFERRED.set(true);
             return None;
         }
