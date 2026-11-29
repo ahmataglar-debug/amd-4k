@@ -553,6 +553,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = min(max(dot(found, LUMA) * bound, 1e-6), 6.0);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    float3 hue_was = was / max(dot(was, LUMA), 1e-6);
+    float3 hue_now = found / max(dot(found, LUMA), 1e-6);
+    was *= saturate((2.0 - length(hue_was - hue_now)) / 0.8);
     light[p] = pack(max(was, found));
 }
 #endif
@@ -662,10 +665,28 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// The HLSL shader source, adjusted by `VICTORY_AMBIENT_LEFTOVER`
+/// (ported from Yaekai/victory-scarlett-3070 `ae29c7b4`):
+/// - unset: keep screen-probe leftover only where its hue matches scene radiance
+///   (scrubs magenta/violet/green probe garbage on grass & foliage).
+/// - `0`: discard all probe leftover, use only the ambient estimate.
+/// - `1`: brightness-only clamp without hue filtering (previous behavior).
+fn source() -> String {
+    const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((2.0 - length(hue_was - hue_now)) / 0.8);\n";
+    match std::env::var("VICTORY_AMBIENT_LEFTOVER").as_deref().map(str::trim) {
+        Ok("0") => SOURCE
+            .replace(HUE, "")
+            .replace("float3 was = unpack(light[p]);", "float3 was = float3(0.0, 0.0, 0.0);"),
+        Ok("1") => SOURCE.replace(HUE, ""),
+        _ => SOURCE.to_owned(),
+    }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let text = source();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{text}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -719,6 +740,21 @@ fn pass() -> Option<&'static Pass> {
             .ok()
     })
     .as_ref()
+}
+
+/// For the light of a mirror's view (`crate::mirror`): the cells buffer,
+/// points buffer, estimate share and constant level (`VIctory-NVIDIA` PR #1762).
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32)> {
+    let (level, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(level) => (level, 0.0),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, level, constant))
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {

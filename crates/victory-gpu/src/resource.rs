@@ -1666,6 +1666,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
+        MADE_IN_PC.set(false);
         let (texture, pooled) = match texture {
             Some(texture) => (Some(texture), false),
             None => match host_texture(&r.desc.from_level(base), r.host.state, clear) {
@@ -1673,6 +1674,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 None => (None, false),
             },
         };
+        if MADE_IN_PC.replace(false) {
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+            IN_PC_ALIVE.fetch_add(1, Relaxed);
+        }
         let Some(texture) = texture else {
             // A VRAM-gate deferral is temporary — do NOT poison `refused` forever
             // (otherwise deferred textures stay permanently black for the whole run).
@@ -1782,20 +1787,51 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return true;
     }
     match memory {
-        // Use raw DXGI VRAM usage (never subtracting fragmented `pool_free` bytes,
-        // which are still allocated in DXGI VRAM and caused 134% VRAM spills).
+        // Credit free space inside already-allocated texture pool blocks (which
+        // takes zero additional DXGI VRAM), while enforcing `VICTORY_ROOM_REAL`
+        // (default on, foxhound) so raw DXGI usage never crosses within 256 MiB
+        // of the card's budget and triggers WDDM spills.
         Some([budget, used, ..]) => {
             let cap = budget / 100 * room_percent();
-            let pool_free = crate::pool::texture_room();
-            if crate::pool::on() && crate::pool::gate() && pool_free >= (64 << 20) && used < cap {
-                return true;
-            }
-            used.saturating_add(crate::shadow::card_room_kept())
+            let credited = used
+                .saturating_sub(crate::pool::texture_room())
+                .saturating_add(crate::shadow::card_room_kept())
                 .saturating_add(targets_room_kept())
-                < cap
+                < cap;
+            if credited && used.saturating_add(REAL_MARGIN) > budget {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = room_real();
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by pool holes alone: VRAM near budget (VICTORY_ROOM_REAL, default on, refuses new card blocks)"
+                    );
+                }
+                if on {
+                    return false;
+                }
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// How near its DXGI budget raw VRAM usage may come before `VICTORY_ROOM_REAL`
+/// reports no room for new card texture blocks (foxhound: 256 MiB).
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
+
+#[cfg(windows)]
+fn room_real() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_REAL").is_none_or(|v| v != "0"))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2129,6 +2165,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    maybe_back_to_card(memory);
     // Do not evict live 3D world textures while the user is sitting in the pause
     // menu (~250 draws/frame) unless VRAM is near critical (>= 95%), otherwise
     // returning from pause hits `!room` and leaves characters/ground pitch-black.
@@ -2582,6 +2619,186 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Whether textures the card has no room for may be placed in PC system memory
+/// (L0) instead of remaining black (`VICTORY_TEXTURES_IN_PC=0`: off; default on,
+/// ported from foxhound v0.2.0-pre.5).
+#[cfg(windows)]
+pub(crate) fn textures_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_IN_PC").is_none_or(|v| v != "0"))
+}
+
+/// Whether a texture may be made in PC system memory now (`textures_in_pc`).
+#[cfg(windows)]
+pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+}
+
+#[cfg(windows)]
+thread_local! {
+    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True when the last host texture created on this thread went into PC L0 memory.
+    static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Title textures whose host copy lives in PC L0 memory; `maybe_back_to_card`
+/// retires idle ones once card VRAM opens up so their next use moves back to VRAM.
+#[cfg(windows)]
+static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+static IN_PC_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(windows)]
+pub(crate) static IN_PC_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn in_pc_heap(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query into a local struct.
+    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }
+        .is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
+}
+
+/// Retires idle PC-memory textures once VRAM drops comfortably below `cap`
+/// (`VICTORY_TEXTURES_BACK=0`: keep them in PC memory; default on, foxhound).
+#[cfg(windows)]
+fn maybe_back_to_card(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: u64 = 64 << 20;
+    const IDLE_MS: u64 = 2_000;
+    const IDLE_FRAMES: u64 = 4;
+    if IN_PC_ALIVE.load(Relaxed) == 0 {
+        return;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_BACK").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else { return };
+    if budget == 0 {
+        return;
+    }
+    let credited = used
+        .saturating_sub(crate::pool::texture_room())
+        .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(targets_room_kept());
+    let line = budget / 100 * room_percent();
+    let below = line.saturating_sub(budget / 10);
+    if credited >= below || used.saturating_add(REAL_MARGIN) > budget {
+        return;
+    }
+    // Take the list BEFORE locking `textures()` or any `r.host.made` (matches `hosted()` lock order).
+    let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    if list.is_empty() {
+        IN_PC_ALIVE.store(0, Relaxed);
+        return;
+    }
+    let room = (below - credited).min(MOST);
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut to_retire = Vec::new();
+    {
+        let all = textures();
+        list.retain(|&at| {
+            if !all.contains(&at) {
+                return false;
+            }
+            if bytes >= room {
+                return true;
+            }
+            // SAFETY: present in `textures()` under its lock, cannot be freed meanwhile.
+            let r = unsafe { &*(at as *const Resource) };
+            let last = r.host.used.load(Relaxed);
+            let Ok(mut made) = r.host.made.try_lock() else {
+                return true;
+            };
+            let Some((host, _)) = made.as_ref() else {
+                return false;
+            };
+            if !in_pc_heap(&host.texture) {
+                return false;
+            }
+            let idle = last != 0
+                && crate::host::long_ago(last, IDLE_MS, IDLE_FRAMES)
+                && !crate::texture::host_wrote(at)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1;
+            if !idle {
+                return true;
+            }
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            r.host.used.store(0, Relaxed);
+            if let Some((host, _)) = made.take() {
+                r.host.gone.store(true, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                to_retire.push(host);
+            }
+            false
+        });
+    }
+    let mut guard = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    guard.extend(list);
+    IN_PC_ALIVE.store(guard.len() as u64, Relaxed);
+    drop(guard);
+    for host in to_retire {
+        crate::host::retire(host);
+    }
+    if went > 0 {
+        let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
+        IN_PC_BACK[1].fetch_add(bytes, Relaxed);
+        if n == went || n / 500 != (n - went) / 500 {
+            tracing::info!(
+                so_far = n,
+                mb = IN_PC_BACK[1].load(Relaxed) >> 20,
+                now = went,
+                "PC-memory textures released to move back to card VRAM (VICTORY_TEXTURES_BACK=0: keep in PC)"
+            );
+        }
+    }
+}
+
+/// While it lives, sampled host textures created on this thread try existing
+/// card pool holes first (`VICTORY_PC_HOLES`) and fall back to PC L0 memory.
+#[cfg(windows)]
+pub(crate) struct InPc(bool);
+
+#[cfg(windows)]
+impl InPc {
+    pub(crate) fn new() -> Self {
+        Self(IN_PC.replace(true))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InPc {
+    fn drop(&mut self) {
+        IN_PC.set(self.0);
+    }
+}
+
+#[cfg(windows)]
+fn note_in_pc(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    MADE_IN_PC.set(true);
+    // SAFETY: plain allocation info query for a live texture.
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes;
+    let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
+    IN_PC_MADE[1].fetch_add(bytes, Relaxed);
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            so_far = n,
+            mb = IN_PC_MADE[1].load(Relaxed) >> 20,
+            "textures made in PC system memory while card VRAM is full (VICTORY_TEXTURES_IN_PC=0: wait)"
+        );
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -2654,13 +2871,25 @@ fn host_texture_as(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, deny shader resource
+    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && (d.flags & PC_FLAGS) == 0;
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
+    // in no texel). When `pc` is active (card near budget), try free holes
+    // inside existing card blocks first (`VICTORY_PC_HOLES`) before spilling to PC L0.
     if !reserved
         && fills(desc)
         && d.sample_count <= 1
@@ -2668,29 +2897,47 @@ fn host_texture_as(
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
     {
         // SAFETY: the description has the host layout, as below.
-        if let Some(t) = unsafe {
-            crate::pool::texture(
-                &host.device,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
-            )
-        } {
+        let placed = unsafe {
+            let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+            let in_holes = if pc && crate::pool::holes_first() {
+                crate::pool::texture_in_holes(&host.device, (&raw const d).cast(), state)
+            } else {
+                None
+            };
+            match in_holes {
+                Some(t) => Some((t, false)),
+                None if pc => crate::pool::texture_pc(&host.device, (&raw const d).cast(), state).map(|t| (t, true)),
+                None => crate::pool::texture(&host.device, (&raw const d).cast(), state).map(|t| (t, false)),
+            }
+        };
+        if let Some((t, went_pc)) = placed {
+            if went_pc {
+                note_in_pc(&host.device, &t);
+            }
             crate::host::name(&t, || {
-                format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+                format!(
+                    "texture {}x{} f{} flags {:#x} ({})",
+                    d.width,
+                    d.height,
+                    d.format,
+                    d.flags,
+                    if went_pc { "in a PC block" } else { "in a block" }
+                )
             });
             return Some((t, true));
         }
     }
     // When `VICTORY_POOL_GATE=1` deferred a speculative texture (or when an
     // 8+ MiB / XOR-swizzled / backoff texture skipped the pool), do NOT fall
-    // through to `CreateCommittedResource` and spill VRAM past budget into WDDM paging.
-    if !reserved && fills(desc) && crate::pool::is_gate_deferred() {
+    // through to `CreateCommittedResource` in VRAM and spill past budget.
+    if !pc && !reserved && fills(desc) && crate::pool::is_gate_deferred() {
         return None;
     }
     let committed_est = footprint(desc).map_or(16 << 20, |f| f.size);
     let speculative = crate::pool::SPECULATIVE.get()
         || (crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get());
-    if !reserved
+    if !pc
+        && !reserved
         && fills(desc)
         && speculative
         && crate::pool::gate()
@@ -2754,8 +3001,8 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
-    } else if !reserved {
+        tracing::warn!(error = %e, desc = ?d, reserved, pc, "no host texture");
+    } else if !reserved && !pc {
         crate::pool::note_vram_alloc(committed_est);
     }
     if !reserved
@@ -2769,8 +3016,18 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if pc {
+            note_in_pc(&host.device, t);
+        }
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            format!(
+                "texture {}x{} f{} flags {:#x}{}",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if pc { " (PC memory)" } else { "" }
+            )
         });
     }
     texture.map(|t| (t, false))

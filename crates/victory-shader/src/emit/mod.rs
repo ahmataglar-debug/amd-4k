@@ -517,7 +517,10 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let env_brdf = container
+        .windows(b"PS_IntegrateEnvBRDF".len())
+        .any(|w| w == b"PS_IntegrateEnvBRDF");
+    lower::with_long_loops_symbol(env_brdf, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
@@ -525,8 +528,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             lower::with_mask_ops_on_numbers(|| translate_plain(container))
         }
         other => other,
-    }
+    })
 }
+
+pub use lower::with_program;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;

@@ -93,9 +93,9 @@ fn fps_line() -> Option<String> {
         return None;
     }
     let mode = if crate::DRIVE_MODE_ACTIVE.load(Ordering::Relaxed) {
-        "  [DRIVE: W/S A/D]"
+        "  DRIVE: W/S A/D"
     } else {
-        "  [FOOT | F/Caps]"
+        "  FOOT: F/CAPS"
     };
     Some(format!("FPS: {:.1}{mode}", f64::from(tenths) / 10.0))
 }

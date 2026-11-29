@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A pixel program's part in a mirror's view ([`crate::mirror`]).
+    #[cfg(windows)]
+    pub(crate) mirror: Option<crate::mirror::Part>,
     /// Serves rays that do not run (`CS_ScreenProbes_ActivateRays`, belobug 6986a57).
     #[cfg(windows)]
     pub(crate) idle_without_rays: bool,
@@ -231,6 +234,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
                 #[cfg(windows)]
                 idle_without_rays,
                 #[cfg(windows)]

@@ -67,6 +67,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    if let Ok(mut pool) = PC_TEXTURES.try_lock() {
+        let pc_limit = if pressure || crate::residency::critical_commit() {
+            0
+        } else {
+            limit.min(STAGING_KEPT)
+        };
+        pool.reclaim(tick, pc_limit, true);
+    }
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -218,7 +226,6 @@ struct Ripe {
 }
 
 impl Ripe {
-    #[cfg(test)]
     const ALL: Ripe = Ripe {
         started: 0,
         finished: 0,
@@ -525,6 +532,7 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -639,6 +647,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    pc: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -675,8 +684,12 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if gone.pc {
+                lock(&PC_TEXTURES).give(gone.piece, now());
+            } else {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&TEXTURES).give(gone.piece, now());
+            }
         }
         left
     }
@@ -839,9 +852,14 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        pc,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -854,12 +872,87 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// Textures that went into free space of card blocks in place of the PC's
+/// memory, and those that found no place there ([`texture_in_holes`]).
+pub(crate) static HOLES_USED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a texture the card has no room for tries the free space in card
+/// blocks before the PC's memory (`VICTORY_PC_HOLES=0`: straight to the
+/// PC's memory; default on, ported from foxhound `97f379ee`).
+pub(crate) fn holes_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PC_HOLES").is_none_or(|v| v != "0"))
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
 /// # Safety
 /// `desc` is a valid description.
 pub(crate) unsafe fn texture(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: caller's contract.
+    unsafe { texture_in_with(&TEXTURES, heap_props, false, true, device, desc, state) }
+}
+
+/// Like [`texture`], but only in free space of blocks already made: no
+/// block is made for it, so the card's memory in use does not grow. For a
+/// texture that would otherwise go to PC memory (`holes_first`).
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_in_holes(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: caller's contract.
+    let made = unsafe { texture_in_with(&TEXTURES, heap_props, false, false, device, desc, state) };
+    let n = HOLES_USED[usize::from(made.is_none())].fetch_add(1, Ordering::Relaxed) + 1;
+    if made.is_some() && (n == 1 || n.is_multiple_of(1000)) {
+        tracing::info!(
+            placed_in_holes = n,
+            missed_holes = HOLES_USED[1].load(Ordering::Relaxed),
+            "textures placed in existing card block holes instead of PC RAM (VICTORY_PC_HOLES=0: off)"
+        );
+    }
+    made
+}
+
+/// Like [`texture`], but backed by PC system memory (L0) when card VRAM is full.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_pc(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    };
+    // SAFETY: caller's contract.
+    unsafe { texture_in_with(&PC_TEXTURES, heap_props, true, true, device, desc, state) }
+}
+
+/// Allocates a placed texture from `pool` using `heap_props`; `grow` permits
+/// creating a new 16 MiB heap when no existing block has room.
+///
+/// # Safety
+/// `desc` is a valid description.
+unsafe fn texture_in_with(
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    pc: bool,
+    grow: bool,
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
@@ -886,9 +979,16 @@ pub(crate) unsafe fn texture(
     let speculative =
         SPECULATIVE.get() || (crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get());
     let max_pct = gate_pct();
+    let ripe = if pc { Ripe::ALL } else { Ripe::now() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let Some((piece, heap, again)) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        if (no_grow() || (gate() && speculative)) && !raw_vram_fits_block(max_pct) {
+    let Some((piece, heap, again)) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+        if !grow {
+            return None;
+        }
+        if pc && crate::residency::upload_refused() {
+            return None;
+        }
+        if !pc && (no_grow() || (gate() && speculative)) && !raw_vram_fits_block(max_pct) {
             if speculative {
                 GATE_DEFERRED.set(true);
             }
@@ -896,7 +996,7 @@ pub(crate) unsafe fn texture(
         }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Properties: heap_props,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
         };
@@ -904,21 +1004,21 @@ pub(crate) unsafe fn texture(
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+            tracing::warn!(error = %e, pc, "no block of texture memory");
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident_as(device, h, crate::host::ResidentKind::TexPoolHeap)
                 .and_then(|()| crate::host::mapped(device))
         {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
             return None;
         }
-        if heap.is_some() {
+        if !pc && heap.is_some() {
             note_vram_alloc(BLOCK);
         }
         heap
     }) else {
-        if gate() && speculative && !raw_vram_fits(max_pct, info.SizeInBytes) {
+        if !pc && grow && gate() && speculative && !raw_vram_fits(max_pct, info.SizeInBytes) {
             GATE_DEFERRED.set(true);
         }
         return None;
@@ -929,11 +1029,15 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
-            made_now(&made);
+            if !pc {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+            }
+            give_back_with(&made, piece, pc);
+            if !pc {
+                made_now(&made);
+            }
             #[cfg(feature = "diagnostics")]
-            {
+            if !pc {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, BLOCK);
@@ -954,7 +1058,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             None
         }
     }

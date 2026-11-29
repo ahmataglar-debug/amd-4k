@@ -426,6 +426,84 @@ struct Look {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
+/// Environment BRDF table programs (`PS_IntegrateEnvBRDF`, `_Beckmann`,
+/// `_ThinFilm`, KyleS98/VIctory-Neo #16): each runs 1,024-sample loops once to
+/// build the indirect-lighting BRDF LUT. Cutting pixel loops at 128 left the
+/// LUT empty and dropped interior/night indirect light to ~50% of console.
+const LONG_LOOP_PROGRAMS: [&str; 3] = ["a467d848ace5810d", "8992ac65c3b6b5eb", "f9b6e2728e0628b0"];
+
+thread_local! {
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LONG_LOOPS_SYMBOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `hash` (first 16 hex digits of the container's BLAKE3) noted
+/// as the program being translated (`VICTORY_LONG_LOOPS`).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Reset(String);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRAM.with(|p| *p.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = PROGRAM.with(|p| std::mem::replace(&mut *p.borrow_mut(), hash.to_ascii_lowercase()));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Runs `f` with whether the shader container embeds a known long-loop BRDF
+/// symbol (`PS_IntegrateEnvBRDF*`).
+pub(super) fn with_long_loops_symbol<T>(matched: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LONG_LOOPS_SYMBOL.set(self.0);
+        }
+    }
+    let _reset = Reset(LONG_LOOPS_SYMBOL.replace(matched));
+    f()
+}
+
+fn long_loops() -> bool {
+    enum Mode {
+        Off,
+        Default,
+        Custom(Vec<String>),
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    match MODE.get_or_init(|| match std::env::var("VICTORY_LONG_LOOPS") {
+        Err(_) => Mode::Default,
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed == "0" {
+                Mode::Off
+            } else if trimmed.is_empty() || trimmed == "1" {
+                Mode::Default
+            } else {
+                let list: Vec<String> = trimmed
+                    .split(',')
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty() && h != "0")
+                    .collect();
+                if list.is_empty() { Mode::Off } else { Mode::Custom(list) }
+            }
+        }
+    }) {
+        Mode::Off => false,
+        Mode::Default => {
+            LONG_LOOPS_SYMBOL.get()
+                || PROGRAM.with(|p| {
+                    let p = p.borrow();
+                    !p.is_empty() && LONG_LOOP_PROGRAMS.iter().any(|h| p.starts_with(h))
+                })
+        }
+        Mode::Custom(list) => PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        }),
+    }
+}
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -13435,6 +13513,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
+            // Environment BRDF table programs (`PS_IntegrateEnvBRDF*`: 1,024-sample loops once).
+            LOOP_LIMIT if self.s.pixel && long_loops() => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
