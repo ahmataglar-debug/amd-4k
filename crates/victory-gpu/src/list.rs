@@ -346,7 +346,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     // `fresh_list`); lists let go of are destroyed outside the lock.
     let (room, over) = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let over: Vec<Idle> = idle.0.drain(cap.min(idle.0.len())..).collect();
+        let keep = cap.min(idle.0.len());
+        let over: Vec<Idle> = idle.0.drain(keep..).collect();
         idle.1 = idle.1.saturating_sub(over.iter().map(|i| i.1).sum::<u64>());
         (cap - idle.0.len(), over)
     };
