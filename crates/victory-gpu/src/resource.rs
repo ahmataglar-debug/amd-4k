@@ -2871,7 +2871,6 @@ fn host_texture_as(
         }
         value
     });
-    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, deny shader resource
     let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && (d.flags & PC_FLAGS) == 0;
     let heap = if pc {
         D3D12_HEAP_PROPERTIES {
