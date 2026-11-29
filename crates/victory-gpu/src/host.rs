@@ -378,8 +378,78 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     resident_as(device, object, ResidentKind::Other)
 }
 
+/// Minimum physical RAM for enabling [`residency_priority_on`] by default
+/// (32 GB PCs report slightly under 32 GiB).
+const RESIDENCY_PRIORITY_MIN_RAM: u64 = 24 << 30;
+
+fn residency_priority_wanted(setting: Option<&str>, ram: Option<u64>) -> bool {
+    match setting {
+        Some(v) => v.trim() != "0",
+        None => ram.is_some_and(|r| r >= RESIDENCY_PRIORITY_MIN_RAM),
+    }
+}
+
+/// Whether render targets, depth buffers, and shader-written UAV memory in
+/// local VRAM receive `D3D12_RESIDENCY_PRIORITY_HIGH` so Windows always pages
+/// read-only textures before frame-critical render targets (`VICTORY_RESIDENCY_PRIORITY`,
+/// default on for >= 24 GiB RAM; `=0` disables; ported from VIctory-NVIDIA PR #1944).
+fn residency_priority_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let setting = std::env::var("VICTORY_RESIDENCY_PRIORITY").ok();
+        let ram = crate::residency::memory_status().map(|m| m.ullTotalPhys);
+        residency_priority_wanted(setting.as_deref(), ram)
+    })
+}
+
+fn residency_priority(
+    flags: D3D12_RESOURCE_FLAGS,
+    kind: D3D12_HEAP_TYPE,
+    pool: D3D12_MEMORY_POOL,
+) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let on_card = kind == D3D12_HEAP_TYPE_DEFAULT
+        || (kind == D3D12_HEAP_TYPE_CUSTOM && pool == D3D12_MEMORY_POOL_L1);
+    (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+}
+
+/// Assigns `D3D12_RESIDENCY_PRIORITY_HIGH` to committed device-local RT/DSV/UAV
+/// resources so WDDM evicts read-only texture blocks first under VRAM pressure.
+fn prioritise(device: &ID3D12Device, object: &impl Interface) {
+    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !residency_priority_on() {
+        return;
+    }
+    let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: live resource; returns error for placed/reserved resources.
+    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+        return;
+    }
+    // SAFETY: live resource.
+    let flags = unsafe { resource.GetDesc() }.Flags;
+    let Some(priority) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else {
+        return;
+    };
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    // SAFETY: one live pageable object and matching priority.
+    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!(
+            "render targets, depth and UAV buffers: high residency priority (VICTORY_RESIDENCY_PRIORITY=0: normal)"
+        );
+    }
+}
+
 /// [`resident`] with a caller attribution tag for diagnostics.
 pub(crate) fn resident_as(device: &ID3D12Device, object: &impl Interface, kind: ResidentKind) -> windows::core::Result<()> {
+    prioritise(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -656,8 +726,10 @@ fn sweep() {
     crate::livecfg::poll();
     if sweep_async() {
         if crate::residency::critical_commit() {
-            // Fast non-blocking trims inline; keep full sweep off the submitting thread.
-            trim_spare_chunks();
+            // Keep warm per-frame scratch & upload floors instead of wiping to 0 MB
+            // every second and causing 25+ CreateCommittedResource storms on the next frame.
+            trim_spare_chunks_to(48 << 20);
+            trim_upload_pool(24 << 20);
             trim_send_spares();
         }
         schedule_sweep_async();
@@ -671,10 +743,24 @@ fn sweep_now() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+    let video = host().and_then(|h| h.video_memory());
+    let critical = crate::residency::critical_commit();
+    let pressured = crate::residency::pressured();
+    if critical {
+        trim_spare_chunks_to(48 << 20);
+        trim_upload_pool(24 << 20);
+    } else if pressured {
+        trim_spare_chunks_to(96 << 20);
+        trim_upload_pool(48 << 20);
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let vram_high = matches!(
+        video,
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88
+    );
+    if pressured || vram_high {
+        crate::texture::trim_linear_spares();
+    }
+    crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -722,11 +808,17 @@ fn log_live_memory() {
         mb(budget),
         mb(shared),
     );
+    let upload_pool_mb = UPLOAD_POOL
+        .lock()
+        .map_or(0, |p| p.bytes)
+        >> 20;
+    let wc_left_mb = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) >> 20;
     tracing::info!(
-        "memory breakdown: buf_mirror={} MB, staging={} MB, scratch={} MB, send={} MB, snap={} MB, lists={}, preludes={}, alloc_trims={}/{}, idle_list_trims={}, tex_gpu={} MB",
+        "memory breakdown: buf_mirror={} MB, staging={} MB, scratch={} MB, upload_pool={} MB, send={} MB, snap={} MB, lists={}, preludes={}, alloc_trims={}/{}, idle_list_trims={}, tex_gpu={} MB, wc_left={} MB",
         crate::shadow::live_span_bytes() >> 20,
         crate::texture::live_staging_bytes() >> 20,
         ALIVE[2].load(Ordering::Relaxed) >> 20,
+        upload_pool_mb,
         send::spare_bytes() >> 20,
         crate::shadow::snapshot_pool_bytes() >> 20,
         ALIVE[0].load(Ordering::Relaxed),
@@ -735,6 +827,7 @@ fn log_live_memory() {
         ALLOCATOR_TRIMS[1].load(Ordering::Relaxed),
         crate::list::TRIMMED_LISTS.load(Ordering::Relaxed),
         crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+        wc_left_mb,
     );
 }
 
@@ -1665,7 +1758,14 @@ impl Drop for HostList {
 }
 
 fn preludes_kept_limit() -> usize {
-    if crate::residency::small_host_ram() { 128 } else { 256 }
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_MAX_PRELUDES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(8, 512))
+            .unwrap_or_else(|| if crate::residency::small_host_ram() { 64 } else { 128 })
+    })
 }
 
 fn prelude_pool() -> bool {
@@ -2688,17 +2788,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// Trims idle scratch chunks down to `budget` bytes (preserving a warm per-frame
+/// working floor instead of wiping to 0 MB and thrashing WDDM allocations).
+fn trim_spare_chunks_to(budget: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.kept.is_empty() || spare.bytes <= budget {
             return;
         }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
+        let mut drop_count = 0usize;
+        let mut remaining = spare.bytes;
+        while drop_count < spare.kept.len() && remaining > budget {
+            remaining = remaining.saturating_sub(spare.kept[drop_count].1);
+            drop_count += 1;
+        }
+        spare.bytes = remaining;
+        if spare.bytes < spare.low {
+            spare.low = spare.bytes;
+        }
+        spare.kept.drain(..drop_count).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -2982,6 +3090,100 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Reusable mapped upload buffer parked after `HostList::reset` (fence completed).
+/// Separates `shared` (L0 write-back UAV for `card_steps > 1`) from plain
+/// `D3D12_HEAP_TYPE_UPLOAD` buffers so live `card_steps` switches stay safe.
+struct UploadPoolEntry {
+    buffer: ID3D12Resource,
+    ptr: *mut u8,
+    size: u64,
+    shared: bool,
+}
+// SAFETY: D3D12 resources are free-threaded; entries are parked only with
+// refcount == 1 after the owning list's GPU fence has completed.
+unsafe impl Send for UploadPoolEntry {}
+
+struct UploadPool {
+    kept: Vec<UploadPoolEntry>,
+    bytes: u64,
+}
+
+static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool {
+    kept: Vec::new(),
+    bytes: 0,
+});
+
+const UPLOAD_POOL_MAX_ITEM: u64 = 4 << 20;
+
+fn upload_pool_budget() -> u64 {
+    if crate::residency::critical_commit() {
+        24 << 20
+    } else if crate::residency::pressured() {
+        48 << 20
+    } else if crate::residency::small_host_ram() {
+        48 << 20
+    } else {
+        64 << 20
+    }
+}
+
+fn take_upload_from_pool(alloc_size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = pool
+        .kept
+        .iter()
+        .position(|e| e.size == alloc_size && e.shared == shared)?;
+    let entry = pool.kept.swap_remove(pos);
+    pool.bytes = pool.bytes.saturating_sub(entry.size);
+    Some((entry.buffer, entry.ptr))
+}
+
+fn give_uploads(entries: Vec<UploadPoolEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    let budget = upload_pool_budget();
+    let mut dropped = Vec::new();
+    {
+        let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries {
+            if entry.size <= UPLOAD_POOL_MAX_ITEM
+                && entry.size >= 4096
+                && entry.size.is_power_of_two()
+                && !entry.ptr.is_null()
+                && references(&entry.buffer) == 1
+                && pool.bytes.saturating_add(entry.size) <= budget
+            {
+                pool.bytes += entry.size;
+                pool.kept.push(entry);
+            } else {
+                dropped.push(entry);
+            }
+        }
+    }
+    drop(dropped);
+}
+
+fn trim_upload_pool(budget: u64) {
+    let freed: Vec<UploadPoolEntry> = {
+        let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.kept.is_empty() || pool.bytes <= budget {
+            return;
+        }
+        let mut out = Vec::new();
+        while pool.bytes > budget {
+            let Some(entry) = pool.kept.pop() else {
+                pool.bytes = 0;
+                break;
+            };
+            pool.bytes = pool.bytes.saturating_sub(entry.size);
+            out.push(entry);
+        }
+        out
+    };
+    drop(freed);
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2989,7 +3191,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<UploadPoolEntry>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
@@ -3059,11 +3261,16 @@ struct Deferred {
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, ptr: *mut u8, size: u64, shared: bool) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push(UploadPoolEntry {
+            buffer,
+            ptr,
+            size,
+            shared,
+        });
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -3078,16 +3285,20 @@ impl Deferred {
 
     /// Releases every held resource/step while preserving moderate container
     /// capacities across `HostList::reset` (avoids ~1,000 malloc/free calls/frame).
+    /// Only called from `HostList::reset` after the list's GPU fence has completed,
+    /// so returning single-reference upload buffers to [`UPLOAD_POOL`] is fence-safe.
     fn clear_keep_cap(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.upload_bytes = 0;
+        // Clear `copies`, `kept`, `backs`, and `texture_backs` BEFORE checking
+        // `references(&entry.buffer) == 1` inside `give_uploads` (RAZDA4A-XEN 6dcc3202):
+        // otherwise duplicate COM references prevent recycling 100% of pooled upload buffers.
         self.copies.clear();
         if self.copies.capacity() > 4096 {
             self.copies.shrink_to(1024);
         }
-        self.uploads.clear();
         self.kept.clear();
         if self.kept.capacity() > 1024 {
             self.kept.shrink_to(256);
@@ -3112,14 +3323,25 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        give_uploads(std::mem::take(&mut self.uploads));
     }
 }
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // A `HostList` dropped outside `reset()` may still be referenced by an
+        // in-flight submission: retire buffers behind the running GPU fence rather
+        // than recycling them directly into `SPARE` / `UPLOAD_POOL`.
+        let plane_uploads = std::mem::take(&mut self.plane_uploads);
+        if !plane_uploads.is_empty() {
+            retire(plane_uploads);
+        }
+        let uploads = std::mem::take(&mut self.uploads);
+        if !uploads.is_empty() {
+            retire(uploads);
+        }
     }
 }
 
@@ -8846,6 +9068,23 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // Optional size cap (`VICTORY_GPU_BACK_MAX_KB=n`; unset: copy every range):
+        // ranges larger than `n` KiB stay on the card without readback or wait.
+        static MOST: OnceLock<Option<usize>> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            let most = std::env::var("VICTORY_GPU_BACK_MAX_KB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            if let Some(kb) = most {
+                tracing::info!(
+                    "shader writes over {kb} KiB stay on the card (VICTORY_GPU_BACK_MAX_KB)"
+                );
+            }
+            most.map(|kb| kb.saturating_mul(1024))
+        });
+        if most.is_some_and(|m| m == 0 || len > m) {
+            return;
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -8867,20 +9106,28 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset (recycled through [`UPLOAD_POOL`] for <= 4 MiB buffers).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it. The buffer
         // is private to this unsubmitted command list, so WDDM guarantees
         // residency before the list executes (`shared_upload_buffer`).
-        let (buffer, data) = if card_steps::stage() > 1 {
-            host.shared_upload_buffer(size)?
+        let shared = card_steps::stage() > 1;
+        let alloc_size = if size <= UPLOAD_POOL_MAX_ITEM {
+            size.max(4096).next_power_of_two()
         } else {
-            host.upload_buffer(size)?
+            size.max(1)
         };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let (buffer, data) = if alloc_size <= UPLOAD_POOL_MAX_ITEM
+            && let Some(hit) = take_upload_from_pool(alloc_size, shared)
+        {
+            hit
+        } else if shared {
+            host.shared_upload_buffer(alloc_size)?
+        } else {
+            host.upload_buffer(alloc_size)?
+        };
+        name(&buffer, || format!("list upload {alloc_size:#x}"));
+        self.deferred().hold_upload(buffer.clone(), data, alloc_size, shared);
         Some((buffer, data))
     }
 
@@ -8910,7 +9157,7 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            self.deferred().hold_upload(buffer.clone(), data, len, false);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -12334,6 +12581,11 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = if defer {
+            if made.is_ok()
+                && let Some(b) = &buffer
+            {
+                prioritise(&self.device, b);
+            }
             made
         } else {
             made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_as(&self.device, b, ResidentKind::UavBuf)))
@@ -13489,6 +13741,40 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn memory_the_card_writes_is_kept_first() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let high = Some(D3D12_RESIDENCY_PRIORITY_HIGH);
+        let own = (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN);
+        for flags in [
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        ] {
+            assert_eq!(super::residency_priority(flags, own.0, own.1), high);
+        }
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, own.0, own.1), None);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0), None);
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
+    }
+
+    #[test]
+    fn the_residency_priority_needs_ram_unless_asked() {
+        use super::residency_priority_wanted as wanted;
+        const GIB: u64 = 1 << 30;
+        assert!(wanted(None, Some(64 * GIB - (300 << 20))));
+        assert!(wanted(None, Some(31 * GIB + (900 << 20))));
+        assert!(!wanted(None, Some(15 * GIB + (700 << 20))));
+        assert!(!wanted(None, None));
+        assert!(wanted(Some("1"), Some(15 * GIB)));
+        assert!(wanted(Some("1"), None));
+        assert!(!wanted(Some("0"), Some(64 * GIB)));
+        assert!(!wanted(Some(" 0 "), Some(64 * GIB)));
     }
 }
 

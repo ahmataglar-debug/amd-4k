@@ -156,7 +156,7 @@ $envMap = [ordered]@{
     VICTORY_JOIN_PARTS                 = '8'
     VICTORY_CARD_STEPS                 = '2'
     VICTORY_PLACED_ORDER               = '1'
-    VICTORY_CARD_AWAKE                 = '1'
+    VICTORY_CARD_AWAKE                 = '0'
     VICTORY_INDIRECT_BATCH             = '2'
     VICTORY_INDIRECT_WINDOW            = '0'
     VICTORY_INDIRECT_REST              = '0'
@@ -177,7 +177,14 @@ $envMap = [ordered]@{
     VICTORY_MAP_THREADS                = '1'
     VICTORY_DSTORAGE_STAGING_MB        = '128'
     VICTORY_D3D12_DRED                 = 'faults'
-    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow'
+    # 02384a60fda6f2d0 = decal-defrag compute pass (5.6-11.8 ms/kare tasarruf; foxhound)
+    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow,02384a60fda6f2d0'
+
+    # --- Faz 1: Copy-Back Kesintisi (21 MB -> ~0.6 MB/kare; kucuk exposure tamponlari korunur) ---
+    VICTORY_GPU_BACK_MAX_KB            = '1024'
+    VICTORY_WC_NO_BACK                 = '1'
+    VICTORY_WC_NO_BACK_MIN_KB          = '256'
+    VICTORY_COPY_BESIDE                = '1'
 
     # --- Telemetri ---
     VICTORY_CARD_SPANS                 = if ($quietLog) { '0' } else { '1' }
@@ -208,12 +215,16 @@ $envMap = [ordered]@{
     VICTORY_MOUSE_SENS_Y               = '0.85'
     VICTORY_MOUSE_INVERT_Y             = '0'
 
-    # --- 12 GB VRAM (RX 6700 XT) + 32 GB RAM Dengeli Butce ---
+    # --- 12 GB VRAM (RX 6700 XT, ~11 GB hedef / %94 DXGI kapisi) + 32 GB RAM ---
     VICTORY_MEMORY_CARD_MB             = '2048'
     VICTORY_CARD_BUFFERS_MIN_KB        = '64'
     VICTORY_CARD_BUFFERS_MB            = '768'
     VICTORY_CARD_ROOM_FOR_TARGETS_MB   = '1536'
-    VICTORY_TEXTURE_ROOM_PERCENT       = '74'
+    VICTORY_TEXTURE_ROOM_PERCENT       = '80'
+    VICTORY_POOL_FULLEST               = '1'
+    VICTORY_POOL_NO_GROW               = '1'
+    VICTORY_RESIDENCY_PRIORITY         = '1'
+    VICTORY_MAX_PRELUDES               = '32'
     VICTORY_TEXTURE_AWAY_MS            = '500'
     VICTORY_CARD_HASH_LEN              = '1'
     VICTORY_WINDOWS_BAR_MB             = '512'

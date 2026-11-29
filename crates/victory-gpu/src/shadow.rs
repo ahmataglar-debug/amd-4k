@@ -120,6 +120,9 @@ pub(crate) struct Shadow {
     /// Lock-free mirror of `pending.len()` so `writes_pending`, `nothing_new`,
     /// and `update_or_defer` skip acquiring `self.pending` when empty (~99% of calls).
     pending_len: std::sync::atomic::AtomicUsize,
+    /// Cached write-combined page attribute (`0`=unknown, `1`=no, `2`=yes) for
+    /// `VICTORY_WC_NO_BACK=1`.
+    wc: std::sync::atomic::AtomicU8,
 }
 
 /// CPU-side backing for a copy whose shader-visible buffer lives in local VRAM
@@ -479,6 +482,46 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+}
+
+/// Bytes declared written by shaders in write-combined card-backed copies and
+/// kept on the card (`VICTORY_WC_NO_BACK=1`).
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether shader writes to large write-combined card-backed copies stay on the
+/// card instead of being compared and copied back (`VICTORY_WC_NO_BACK=1`; off by default).
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// Minimum buffer size in bytes for [`wc_no_back`] (`VICTORY_WC_NO_BACK_MIN_KB`,
+/// default `256` KiB so tiny exposure/readback buffers still return to CPU).
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1024)
+    })
+}
+
+fn is_write_combined_addr(addr: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
+    };
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: plain VirtualQuery into a local struct.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: read-only address-space query.
+    let got = unsafe { VirtualQuery(addr as *const _, &mut mbi, size_of_val(&mbi)) };
+    got != 0
+        && ((mbi.AllocationProtect & PAGE_WRITECOMBINE) != 0
+            || (mbi.Protect & PAGE_WRITECOMBINE) != 0)
 }
 
 /// Whether retired/sole-owned shadow backing D3D12 buffers (`shared_buffer`,
@@ -3937,6 +3980,24 @@ impl Shadow {
             write_gen: AtomicU64::new(0),
             exact_parent: None,
             pending_len: std::sync::atomic::AtomicUsize::new(0),
+            wc: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    /// Cached check whether this copy's title memory was allocated write-combined
+    /// (`PAGE_WRITECOMBINE`), delegating to [`exact_parent`] for exact sub-views.
+    fn is_write_combined(&self) -> bool {
+        if let Some(parent) = self.exact_parent() {
+            return parent.is_write_combined();
+        }
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined_addr(self.start as usize);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                wc
+            }
         }
     }
 
@@ -3963,6 +4024,16 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            return;
+        }
+        if self.card.is_some()
+            && wc_no_back()
+            && self.len >= wc_no_back_min()
+            && self.is_write_combined()
+        {
+            self.written.store(true, Ordering::Relaxed);
+            self.write_gen.fetch_add(1, Ordering::Release);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);

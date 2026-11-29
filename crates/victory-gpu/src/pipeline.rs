@@ -125,10 +125,10 @@ fn is_activate_rays(container: &[u8]) -> bool {
     container.windows(NAME.len()).any(|w| w == NAME)
 }
 
-/// Optional comma-separated compute shader name substrings to skip at runtime
+/// Optional comma-separated compute shader name substrings or 16-hex blake3 hashes
 /// (`VICTORY_SKIP_COMPUTE_NAMES=...`) for fast A/B profiling without rebuilds.
 #[cfg(windows)]
-fn skipped_compute_name(container: &[u8]) -> Option<&'static str> {
+fn skipped_compute_name(hash: &str, container: &[u8]) -> Option<&'static str> {
     static PATTERNS: OnceLock<Vec<String>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         std::env::var("VICTORY_SKIP_COMPUTE_NAMES")
@@ -140,6 +140,9 @@ fn skipped_compute_name(container: &[u8]) -> Option<&'static str> {
             .collect()
     });
     for pat in patterns {
+        if hash.eq_ignore_ascii_case(pat) {
+            return Some(pat.as_str());
+        }
         let bytes = pat.as_bytes();
         if container.windows(bytes.len()).any(|w| w == bytes) {
             return Some(pat.as_str());
@@ -205,7 +208,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             let symbol = embedded_shader_name(bytes);
             #[cfg(windows)]
             let idle_without_rays = stage == "compute" && (is_activate_rays(bytes) || {
-                if let Some(pat) = skipped_compute_name(bytes) {
+                if let Some(pat) = skipped_compute_name(&hash, bytes) {
                     let sym = symbol.as_deref().unwrap_or("<unnamed>");
                     tracing::info!(hash = %hash, pattern = pat, name = %sym, "compute shader marked skipped by VICTORY_SKIP_COMPUTE_NAMES");
                     true

@@ -125,11 +125,19 @@ pub(crate) fn gate() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
 }
 
+/// Whether allocating new 16 MiB texture blocks stops completely once raw DXGI
+/// VRAM reaches [`gate_pct`] (`VICTORY_POOL_NO_GROW=1`; off by default), forcing
+/// strict packing into existing [`fullest`] blocks instead of growing VRAM.
+pub(crate) fn no_grow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_NO_GROW").is_some_and(|v| v == "1"))
+}
+
 /// Maximum DXGI VRAM percentage before `VICTORY_POOL_GATE` defers new speculative
-/// texture allocations: tracks `texture_room_pct + 14%` (clamped 84..96%, default 92%).
+/// texture allocations: tracks `texture_room_pct + 14%` (clamped 84..95%, default 92%).
 pub(crate) fn gate_pct() -> u64 {
     crate::livecfg::get_u64(crate::livecfg::Key::TextureRoomPct)
-        .map_or(92, |p| p.saturating_add(14).clamp(84, 96))
+        .map_or(92, |p| p.saturating_add(14).clamp(84, 95))
 }
 
 static RAW_VRAM_PENDING: AtomicU64 = AtomicU64::new(0);
@@ -880,8 +888,10 @@ pub(crate) unsafe fn texture(
     let max_pct = gate_pct();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let Some((piece, heap, again)) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        if gate() && speculative && !raw_vram_fits_block(max_pct) {
-            GATE_DEFERRED.set(true);
+        if (no_grow() || (gate() && speculative)) && !raw_vram_fits_block(max_pct) {
+            if speculative {
+                GATE_DEFERRED.set(true);
+            }
             return None;
         }
         let desc = D3D12_HEAP_DESC {
