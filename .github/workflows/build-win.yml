@@ -1,0 +1,51 @@
+name: Build VIctory-AMD-4K (7500F / 6700 XT)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      target_cpu:
+        description: 'Target CPU codegen (znver4 = Ryzen 7500F, x86-64-v3 = universal AVX2)'
+        required: false
+        default: 'znver4'
+        type: choice
+        options:
+          - znver4
+          - x86-64-v3
+          - generic
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build victory.exe
+        shell: pwsh
+        run: |
+          $cpu = "${{ inputs.target_cpu }}"
+          if (-not $cpu) { $cpu = "znver4" }
+          Write-Host "Building victory.exe for x86_64-pc-windows-msvc (target-cpu=$cpu)..."
+          if ($cpu -ne "generic") {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-cpu=$cpu"
+          }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p victory
+
+      - name: Upload victory.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: victory-7500f-6700xt-exe
+          path: target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error

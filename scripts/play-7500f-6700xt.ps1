@@ -1,0 +1,284 @@
+# VIctory-AMD Tuned Launcher for AMD Ryzen 5 7500F (6c/12t Zen 4) + RX 6700 XT (12 GB) + 32 GB RAM
+# Clean, bisectable profiles built on play-amd.ps1's proven-stable baseline.
+param(
+    [ValidateSet('1', '2', '3', '4')][string]$Mode = '1',
+    [switch]$NoBackup
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+$victory = Join-Path $repo 'target\release\victory.exe'
+$liveCfg = Join-Path $repo 'victory_live_6700xt.cfg'
+$logFile = Join-Path $repo 'victory_live_6700xt.log'
+$settingsPath = Join-Path $repo 'victory-amd-settings.txt'
+
+function Test-GameDir([string]$d) {
+    if (-not $d -or -not (Test-Path -LiteralPath (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $d 'shaders.rpf')) -or (Test-Path -LiteralPath (Join-Path $d 'MicrosoftGame.config'))
+}
+
+$gameDir = $null
+$txt = Join-Path $repo 'game_dir.txt'
+if (Test-Path -LiteralPath $txt) {
+    $d = (Get-Content -LiteralPath $txt -Encoding UTF8 -TotalCount 1).Trim().Trim('"')
+    if (Test-GameDir $d) { $gameDir = $d }
+}
+if (-not $gameDir) {
+    $fallback = Join-Path (Split-Path $repo -Parent) 'Game'
+    if (Test-GameDir $fallback) { $gameDir = $fallback }
+}
+if (-not $gameDir) {
+    Write-Host 'Game folder not found! Put the path containing game_scarlett_master.exe in game_dir.txt.'
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $victory)) {
+    Write-Host "Binary not found at $victory"
+    exit 1
+}
+if (Get-Process victory -ErrorAction SilentlyContinue) {
+    Write-Host 'GTA VI (victory.exe) is already running. Close it first.'
+    exit 1
+}
+
+$gameExe = Join-Path $gameDir 'game_scarlett_master.exe'
+
+# Optional SHA-256 verified save backup (every 6 hours)
+if (-not $NoBackup) {
+    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
+    if (Test-Path -LiteralPath $src) {
+        $backupRoot = Join-Path $env:USERPROFILE 'victory-save-backups'
+        $latest = Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $needBackup = ($null -eq $latest) -or (((Get-Date) - $latest.LastWriteTime).TotalHours -ge 6)
+        if ($needBackup) {
+            $dst = Join-Path $backupRoot ('7952987A-{0:yyyyMMdd-HHmmss}-7500f' -f (Get-Date))
+            New-Item -ItemType Directory -Force $backupRoot | Out-Null
+            Copy-Item $src $dst -Recurse -Force
+            $files = @(Get-ChildItem $src -Recurse -File)
+            $bad = 0
+            foreach ($f in $files) {
+                $t = Join-Path $dst $f.FullName.Substring($src.Length)
+                if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
+            }
+            if ($bad -gt 0) { Write-Host "Save backup verification failed ($bad/$($files.Count)). Aborting."; exit 1 }
+            Write-Host "Saves backed up & SHA-256 verified: $dst ($($files.Count) files)"
+        }
+    }
+}
+
+$keepEnv = @('VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR')
+Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keepEnv } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+
+$useEnhanced = '0'
+$useThin = '0'
+$quietLog = $true
+$modeLabel = ''
+
+switch ($Mode) {
+    '1' {
+        $useEnhanced = '0'; $useThin = '0'; $quietLog = $true
+        $modeLabel = 'Series S 720p | GUNLUK OYUN (Ayna Fix + 512MB Shadow Pool + PC Kontroller + Sessiz Log)'
+    }
+    '2' {
+        $useEnhanced = '0'; $useThin = '0'; $quietLog = $false
+        $modeLabel = 'Series S 720p | LOGLU TEST (Mod 1 + Detayli FPS/Stutter Telemetrisi)'
+    }
+    '3' {
+        $useEnhanced = '1'; $useThin = '0'; $quietLog = $false
+        $modeLabel = 'Series S 720p | ENHANCED BARRIERS TEST (Yeni EXE legal_state testi, Loglu)'
+    }
+    '4' {
+        $useEnhanced = '0'; $useThin = '1'; $quietLog = $false
+        $modeLabel = 'Series S 720p | CPU TEST (Mod 2 + THIN=1, 4 thread)'
+    }
+}
+
+$envMap = [ordered]@{
+    VICTORY_FRAME_INTERVAL_MS          = '0'
+    VICTORY_TEARING                    = '1'
+    VICTORY_FPS_LINE                   = '1'
+
+    # --- Barrier Ayarlari (ENHANCED_BARRIERS=0 ayna 0x80070057 crashini cozdu) ---
+    VICTORY_COALESCE_BARRIERS          = '1'
+    VICTORY_SMART_BARRIERS             = '1'
+    VICTORY_ENHANCED_BARRIERS          = $useEnhanced
+    VICTORY_JOIN_BARRIERS              = '1'
+
+    # --- Stabil CPU / Thread Tabani (Ryzen 5 7500F 6c/12t) ---
+    VICTORY_THIN                       = $useThin
+    VICTORY_ASK_NORESET                = '1'
+    VICTORY_ASK_SPREAD                 = '0'
+    VICTORY_LAND_ASIDE                 = '0'
+    VICTORY_ASYNC_SUBMIT               = '1'
+    VICTORY_WIDE_THREADS               = '4'
+    VICTORY_WIDE_SPIN                  = '0'
+    VICTORY_LAND_THREADS               = '4'
+    VICTORY_LAND_SKIP                  = '1'
+    VICTORY_TITLE_PRIORITIES           = '1'
+    VICTORY_GUARD_HOT                  = '0'
+    VICTORY_GUARD_REST                 = '3000'
+    VICTORY_REFRESH_FRONT              = '1'
+    VICTORY_HEAP_WORKER                = '1'
+    VICTORY_RESIDENCY                  = '1'
+    VICTORY_PLANES                     = '1'
+
+    # --- Renderer Ports 1-7 ---
+    VICTORY_PORT_CONSTANTS             = '1'
+    VICTORY_PORT_CBV                   = '1'
+    VICTORY_PORT_CBV_PLACE             = '1'
+    VICTORY_PORT_GUARD                 = '1'
+    VICTORY_PORT_JOURNAL               = '1'
+    VICTORY_PORT_HIGH                  = '1'
+    VICTORY_PORT_HIGH_MB               = '512'
+    VICTORY_PORT_PRIVATE               = '1'
+    VICTORY_PORT_PRIVATE_MB            = '256'
+    VICTORY_PORT_PRIVATE_MAX_MB        = '16'
+    VICTORY_PORT_DESCRIPTORS           = '1'
+    VICTORY_PORT_CONSTANTS_ORDER       = '1'
+    VICTORY_PORT_CONSTANTS_ORDER_ALONE = '1'
+    VICTORY_SYNC_FINE                  = '0'
+    VICTORY_HEAP_SYNC_EARLY            = '4'
+
+    # --- Shader & GPU Pipeline (0-TDR guvenli liste) ---
+    VICTORY_FAST_MATH                  = '31'
+    VICTORY_FAST_LEGACY                = '1'
+    VICTORY_FAST_RCP                   = '1'
+    VICTORY_EARLY_DEPTH                = '1'
+    VICTORY_SHADER_KEY                 = 'source'
+    VICTORY_SHADER_OPT                 = '127'
+    VICTORY_ALIAS_DEDUP                = '1'
+    VICTORY_EXACT_RAW_TWINS            = '1'
+    VICTORY_EXACT_SYNC                 = '1'
+    VICTORY_SHADOW_POOL                = '1'
+    # 32 GB RAM icin genisletilmis 64K shadow buffer havuzu (78s MakeResident+mapped takilmasini keser)
+    VICTORY_SHADOW_POOL_MB             = '512'
+    VICTORY_DEFER_RESIDENT             = '1'
+    VICTORY_LANE_CORE                  = '1'
+    VICTORY_JOIN_PARTS                 = '8'
+    VICTORY_CARD_STEPS                 = '2'
+    VICTORY_PLACED_ORDER               = '1'
+    VICTORY_CARD_AWAKE                 = '1'
+    VICTORY_INDIRECT_BATCH             = '2'
+    VICTORY_INDIRECT_WINDOW            = '0'
+    VICTORY_INDIRECT_REST              = '0'
+    VICTORY_MESH_LAUNCH                = '1'
+    VICTORY_BVH_NO_HIT                 = '1'
+    VICTORY_UNDER_WIDE                 = '1'
+    VICTORY_LAND_ECHO                  = '1'
+    VICTORY_RELAY                      = '2'
+    VICTORY_RELAY_COPY                 = '1'
+    VICTORY_FETCH_CHECK                = '0'
+    VICTORY_LATE_WAIT_LISTS            = '128'
+    VICTORY_SETTLE_ROOM                = '1'
+    VICTORY_TABLE_STAGES               = '1'
+    VICTORY_WIDE_BACK                  = '1'
+    VICTORY_LAND                       = '1'
+    VICTORY_JOIN_COPIES                = '1'
+    VICTORY_CARD_REHASH_RUNS           = '1'
+    VICTORY_MAP_THREADS                = '1'
+    VICTORY_DSTORAGE_STAGING_MB        = '128'
+    VICTORY_D3D12_DRED                 = 'faults'
+    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow'
+
+    # --- Telemetri ---
+    VICTORY_CARD_SPANS                 = if ($quietLog) { '0' } else { '1' }
+    VICTORY_LOG_TOP_COPIES             = if ($quietLog) { '0' } else { '1' }
+
+    # --- Lighting / Exposure ---
+    VICTORY_AMBIENT                    = '0.60'
+    VICTORY_AMBIENT_AIR                = '0.0'
+    VICTORY_AMBIENT_REFLECT            = '0.50'
+    VICTORY_AMBIENT_SETTLE             = '200,2.5,2.0'
+    VICTORY_HDR_SCRUB                  = '1'
+    VICTORY_HDR_SCRUB_MAX              = '16'
+    VICTORY_EXPOSURE_MAX_EV_X10        = '120'
+    VICTORY_EXPOSURE_BIAS_X10          = '0'
+    VICTORY_EXPOSURE_TRACE             = '0'
+    VICTORY_TABLED_REREAD              = '1'
+    VICTORY_HEAP_ROUND                 = '64'
+    VICTORY_TEXTURE_BACK               = '1'
+    VICTORY_READBACK_POOL              = '1'
+    VICTORY_READBACK_POOL_MB           = '64'
+    VICTORY_TEXBACK_ASYNC              = '1'
+
+    # --- Windows PC Fare + Klavye -> Xbox Kontrol Katmani ---
+    VICTORY_GAMEPAD_MOUSE              = '1'
+    VICTORY_MOUSE_CAMERA               = '1'
+    VICTORY_MOUSE_AUTO_CAPTURE         = '1'
+    VICTORY_MOUSE_SENS                 = '1.0'
+    VICTORY_MOUSE_SENS_Y               = '0.85'
+    VICTORY_MOUSE_INVERT_Y             = '0'
+
+    # --- 12 GB VRAM (RX 6700 XT) + 32 GB RAM Dengeli Butce ---
+    VICTORY_MEMORY_CARD_MB             = '2048'
+    VICTORY_CARD_BUFFERS_MIN_KB        = '64'
+    VICTORY_CARD_BUFFERS_MB            = '768'
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB   = '768'
+    VICTORY_TEXTURE_ROOM_PERCENT       = '78'
+    VICTORY_TEXTURE_AWAY_MS            = '500'
+    VICTORY_CARD_HASH_LEN              = '1'
+    VICTORY_WINDOWS_BAR_MB             = '512'
+    VICTORY_WINDOW_BUDGET_MB           = '1024'
+    VICTORY_WINDOW_KB                  = '512'
+    VICTORY_WINDOW_TAILS               = '1'
+    VICTORY_KEEP_FREED                 = '0'
+    VICTORY_ALLOCATOR_TRIM             = '1'
+    VICTORY_ALLOCATOR_TRIM_S           = '90'
+    VICTORY_BUDGET_PACK                = '1'
+    VICTORY_LIST_POOL_IDLE_S           = '30'
+    VICTORY_TEXTURE_POOL               = '1'
+    VICTORY_RIPE_BLOCKS                = '6'
+    VICTORY_STAGING_POOL_BLOCKS        = '4'
+    VICTORY_STAGING_POOL               = '1'
+    VICTORY_STAGING_POOL_MB            = '32'
+    VICTORY_UPLOAD_AHEAD               = '1'
+    VICTORY_SHOW_AFTER                 = '1'
+    VICTORY_LEVELS_ON_DEMAND           = '0'
+    VICTORY_HELD_LEVELS                = '1'
+    VICTORY_TEXTURE_NO_WAIT            = '0'
+    VICTORY_TEXTURE_STAGE_MB           = '160'
+    VICTORY_TEXTURE_STAGE_MS           = '120'
+    VICTORY_TEXTURE_LOOK_MS            = '150'
+    VICTORY_EARLY_TEXTURES_MS          = '24'
+    VICTORY_TEXTURE_CATCHUP            = '1'
+    VICTORY_TEXTURE_STORE              = (Join-Path $env:LOCALAPPDATA 'victory\cache\textures')
+    VICTORY_TEXTURE_STORE_RAM_MB       = '64'
+    VICTORY_TEXTURE_STORE_MAX_MB       = '24576'
+    VICTORY_GPU_DETILE                 = '0'
+    VICTORY_PAGE_WRITES                = '1'
+    VICTORY_PIPELINE_WAIT_MS           = '200'
+    VICTORY_PIPELINE_WORKERS           = '4'
+    VICTORY_PIPELINE_LOWEST            = '0'
+    VICTORY_PIPELINE_LOW_MEMORY        = '1'
+    VICTORY_LIBRARY_STORE_LATER        = '1'
+    VICTORY_BURY_LAG                   = '8'
+    VICTORY_SERIES_S_HEIGHT            = '720'
+    VICTORY_LIVE_CONFIG                = $liveCfg
+    VICTORY_MENU_FILE                  = $settingsPath
+    VICTORY_MENU_PLAY                  = (Join-Path $repo 'Play-7500F-6700XT.cmd')
+    VICTORY_MENU_ARGS                  = $Mode
+    VICTORY_LOG_FILE                   = $logFile
+}
+
+if ($useThin -eq '1') {
+    $envMap['VICTORY_THIN_THREADS'] = '4'
+}
+
+foreach ($k in $envMap.Keys) { Set-Item "Env:$k" $envMap[$k] }
+$env:RUST_LOG = if ($quietLog) { 'warn' } else { 'info' }
+
+Write-Host '=========================================================================='
+Write-Host "  VIctory-AMD Tuned  |  $modeLabel"
+Write-Host '  Target: Ryzen 5 7500F (6c/12t) + RX 6700 XT (12GB) + 32GB RAM'
+Write-Host '  Kontroller (yeni EXE): Fare=Kamera (oto kilit) | F8/MMB=Imlec | F7=Surus Modu'
+Write-Host '  WASD=Hareket | Shift=Kos(A) | Space=Zipla(X) | F=Arac(Y) | R=Reload(B)'
+Write-Host '  Tab/Q=Silah(LB) | E=Siper(RB) | LCtrl=Egil(L3) | V=Kamera | LMB/RMB=RT/LT'
+Write-Host "  Log: $logFile  (RUST_LOG=$($env:RUST_LOG))"
+Write-Host '=========================================================================='
+
+Push-Location $repo
+try {
+    & cmd.exe /d /c "`"$victory`" run `"$gameExe`" --console series-s --execute > `"$logFile`" 2>&1"
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+}
