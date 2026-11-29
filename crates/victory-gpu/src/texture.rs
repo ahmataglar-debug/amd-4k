@@ -178,6 +178,65 @@ struct Last {
     /// The frame it was read in ahead of its submission
     /// ([`Staging::refresh_ahead`]).
     ahead: Option<u64>,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before).
+///
+/// Every single-level linear R8 texture counts as such a plane (a video's
+/// frames are), and each list that used one filled an upload buffer with all
+/// of it when it was submitted, changed or not: in a world cutscene with no
+/// video a fifth of the submitting thread's time went into `fill_plane`
+/// (cut to some 2% with this). A plane whose bytes change (a video) is
+/// still uploaded by every list that uses it in the frame it changed.
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: uploads of such planes recorded, uploads left out as the
+/// memory was what the last asking found, and their bytes.
+static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A linear plane's memory had digest `now` at its asking in `frame`
+/// ([`Staging::plane_unchanged`]): whether that is what the asking before
+/// found. Four askings in a row that found it changed make it a video, taken
+/// as changing for the next 30 frames unasked.
+fn plane_asked(last: &mut Last, frame: u64, now: Digest) -> bool {
+    const VIDEO: u32 = 4;
+    const TRUST: u64 = 30;
+    let same = last.plane == Some(now);
+    last.plane = Some(now);
+    last.plane_frame = frame;
+    last.plane_same = same;
+    if same {
+        last.plane_changes = 0;
+    } else {
+        last.plane_changes += 1;
+        if last.plane_changes >= VIDEO {
+            last.plane_changes = 0;
+            last.plane_trust_until = frame + TRUST;
+        }
+    }
+    same
+}
+
+/// Whether a linear plane's bytes are read for its upload without the
+/// runtime's lock on its mappings first (`VICTORY_PLANE_PIN=1`: always with
+/// the lock, as before; [`fill_plane`]).
+fn plane_unpinned() -> bool {
+    static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*PIN.get_or_init(|| std::env::var_os("VICTORY_PLANE_PIN").is_some_and(|v| v == "1"))
 }
 
 /// Frames a brand-new guarded texture is hashed at every check to catch
@@ -918,6 +977,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last recorded its upload:
+        // the host copy holds these bytes (`VICTORY_PLANE_SAME`).
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         if let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1177,15 +1252,30 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading_range(at, len);
     // SAFETY: the list owns this upload allocation exclusively until its GPU fence completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
-        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+    let straight = mip.offset == 0 && mip.pitch as usize * layout.desc.element_bytes as usize == pitch && bytes <= len;
+    // First without the runtime's lock on its mappings: a read that has
+    // every page is the plane's bytes whether a mapping changes meanwhile or
+    // not (a page that stays shows the same memory after the change), and
+    // one that misses a page fails (the read is the kernel's, or a copy that
+    // takes the fault) and is made again below, with the lock. The
+    // submitting thread waited for that lock here behind the title's
+    // mappings while a scene streams in (`VICTORY_PLANE_PIN=1`: always with
+    // the lock, as before).
+    if plane_unpinned() {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| crate::host::read_into(at as *const _, read) && layout.detile(read, 0, 0, out, pitch, bytes).is_ok())
+        };
+        if read {
+            return;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading_range(at, len);
+    if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -1478,6 +1568,26 @@ impl Staging {
             && self.footprints.len() == 1
             && self.footprints[0].Offset == 0
             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+    }
+
+    /// Whether a linear plane's memory ([`Staging::movie_plane`]) is what the
+    /// asking before this one found, of an earlier frame ([`plane_same`]).
+    /// Asked once a frame: every list of the frame gets that answer, so a
+    /// plane that changes is uploaded by each list that uses it, as before.
+    /// One that changed at four askings in a row is a video: taken as
+    /// changing for the next 30 frames without reading it.
+    fn plane_unchanged(&self) -> bool {
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < last.plane_trust_until {
+            return false;
+        }
+        if last.plane.is_some() && last.plane_frame == frame {
+            return last.plane_same;
+        }
+        let (at, len) = self.memory();
+        let now = with_title(at as *const u8, len, digest);
+        plane_asked(&mut last, frame, now)
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2453,6 +2563,36 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::{Digest, Last, plane_asked};
+
+    /// A plane is unchanged when its asking finds what the one before found;
+    /// its first asking finds it changed. Four changes in a row make it a
+    /// video, taken as changing for 30 frames; one unchanged asking between
+    /// changes starts the count anew.
+    #[test]
+    fn a_plane_is_same_only_when_its_bytes_are() {
+        let mut last = Last::default();
+        let (a, b) = (Digest(1), Digest(2));
+        assert!(!plane_asked(&mut last, 1, a), "never asked: changed");
+        assert!(plane_asked(&mut last, 2, a));
+        assert!(last.plane_same && last.plane_frame == 2 && last.plane_changes == 0);
+        assert!(!plane_asked(&mut last, 3, b));
+        assert!(!plane_asked(&mut last, 4, a));
+        assert!(plane_asked(&mut last, 5, a), "unchanged again");
+        assert_eq!(last.plane_changes, 0);
+        assert_eq!(last.plane_trust_until, 0);
+        for (frame, now) in [(6, b), (7, a), (8, b)] {
+            assert!(!plane_asked(&mut last, frame, now));
+            assert_eq!(last.plane_trust_until, 0, "not a video yet at {frame}");
+        }
+        assert!(!plane_asked(&mut last, 9, a));
+        assert_eq!(last.plane_trust_until, 39, "a video: changing for 30 frames");
+        assert_eq!(last.plane_changes, 0);
     }
 }
 

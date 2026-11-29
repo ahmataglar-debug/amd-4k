@@ -2718,6 +2718,80 @@ impl Drop for Compared {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = now.len().min(was.len());
+        if n >= 64 && runs_wide() && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2; both slices are `n` long.
+            return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+        }
+    }
+    changed_runs_bytes(now, was)
+}
+
+/// Whether [`changed_runs`] compares 64 bytes at a time with AVX2 where it
+/// can (on by default; `VICTORY_RUNS_AVX2=0`: byte by byte once a
+/// difference is found, as before). A page the title rewrote here and
+/// there was walked a byte at a time from its first differing byte on.
+#[cfg(target_arch = "x86_64")]
+fn runs_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RUNS_AVX2").is_none_or(|v| v != "0"))
+}
+
+/// [`changed_runs`], 64 bytes at a time: the same runs.
+///
+/// # Safety
+/// AVX2, and two slices of one length.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = now.len().min(was.len());
+    let mut i = 0;
+    while i + 64 <= n {
+        // SAFETY: inside both slices (`i + 64 <= n`).
+        let (lo, hi) = unsafe {
+            (
+                _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(now.as_ptr().add(i).cast()),
+                    _mm256_loadu_si256(was.as_ptr().add(i).cast()),
+                ),
+                _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(now.as_ptr().add(i + 32).cast()),
+                    _mm256_loadu_si256(was.as_ptr().add(i + 32).cast()),
+                ),
+            )
+        };
+        let same = u64::from(_mm256_movemask_epi8(lo) as u32) | (u64::from(_mm256_movemask_epi8(hi) as u32) << 32);
+        let mut differ = !same;
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + first as usize, count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 64;
+    }
+    while i < n {
+        if now[i] != was[i] {
+            push(i, 1);
+        }
+        i += 1;
+    }
+    runs
+}
+
+/// [`changed_runs`] without AVX2.
+fn changed_runs_bytes(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -3068,7 +3142,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, changed_runs_bytes, dword_runs, put_changed, word_runs, word_runs_put};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3319,6 +3393,42 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn wide_changed_runs_are_the_byte_runs() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..400 {
+            let n = [0, 1, 63, 64, 65, 127, 128, 129, 300, 4096, PAGE][round % 11];
+            let was: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            let mut now = was.clone();
+            // Single bytes, runs across 64-byte blocks, whole blocks.
+            for _ in 0..(next() % 80) as usize {
+                if n == 0 {
+                    break;
+                }
+                let at = (next() as usize) % n;
+                let len = [1, 2, 31, 64, 70, 200][(next() % 6) as usize].min(n - at);
+                for b in &mut now[at..at + len] {
+                    *b = b.wrapping_add(1 + (next() % 255) as u8);
+                }
+            }
+            assert_eq!(changed_runs(&now, &was), changed_runs_bytes(&now, &was), "round {round} n {n}");
+            // A longer `now` is compared over the common length only.
+            let mut longer = now.clone();
+            longer.extend_from_slice(&[0xa5; 9]);
+            assert_eq!(changed_runs(&longer, &was), changed_runs_bytes(&now, &was), "round {round} n {n}");
+        }
+        // Every byte differs: one run over all of it.
+        let a = vec![0u8; 1000];
+        let b = vec![1u8; 1000];
+        assert_eq!(changed_runs(&a, &b), [(0, 1000)]);
     }
 }
 

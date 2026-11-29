@@ -1284,6 +1284,7 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                entry_gen_store(i, self.list[i as usize].1);
                 i
             }
         };
@@ -1326,10 +1327,26 @@ fn words_for(view: View) -> [u32; 2] {
         }
     }
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
+    if !desc_template() {
+        if let Some(words) = views_read().entry_of(&view) {
+            return words;
+        }
+        return views_write().entry(view);
+    }
+    if let Some(words) = tls_words_get(&view) {
         return words;
     }
-    views_write().entry(view)
+    let known = views_read().entry_of(&view);
+    let words = match known {
+        Some(words) => words,
+        None => views_write().entry(view.clone()),
+    };
+    // Only while the entry is still at that generation (a `forget` may
+    // have run since the lock was let go).
+    if entry_gen_load(words[0]) == words[1] {
+        tls_words_put(view, words);
+    }
+    words
 }
 
 #[inline]
@@ -1341,22 +1358,145 @@ fn shape_hash(shape: &Shape) -> usize {
 }
 
 /// Thread-local caches for append-only, immutable `PLACED` shapes:
-/// - `SHAPE_BY_ID`: 256-slot direct-mapped `id -> Shape` for lock-free `view_at`
-/// - `SHAPE_BY_VAL`: 64-slot direct-mapped `Shape -> id` for lock-free `words_for`
-const TLS_ID_SLOTS: usize = 256;
-const TLS_VAL_SLOTS: usize = 64;
+/// - `SHAPE_BY_ID`: direct-mapped `id -> Shape` for lock-free `view_at`
+/// - `SHAPE_BY_VAL`: direct-mapped `Shape -> id` for lock-free `words_for`
+const TLS_ID_SLOTS: usize = 512;
+const TLS_VAL_SLOTS: usize = 512;
 
 thread_local! {
     static SHAPE_BY_ID: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SHAPE_BY_VAL: std::cell::RefCell<Vec<(u32, Shape)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Direct-mapped 256-slot TLS cache for `kind == 0` `view_at(i, generation)`,
-    /// validated by `FORGET_GEN` so `HostHeap::mirror` / `sync_heaps` skip `VIEWS.read()`.
+    /// validated by `FORGET_GEN` so `HostHeap::mirror` / `sync_heaps` skip `VIEWS.read()`
+    /// (`VICTORY_DESC_TEMPLATE=0` only).
     static VIEW_BY_SLOT: std::cell::RefCell<Vec<(u32, u32, u64, View)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// [`desc_template`]: table entry `i` -> `(i, generation, view)`, direct
+    /// mapped by `i`, validated per slot by [`entry_gen_load`].
+    static ENTRY_BY_SLOT: std::cell::RefCell<Vec<(u32, u32, View)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// [`desc_template`]: 2-way `View -> (i, generation)` for [`words_for`],
+    /// validated per slot by [`entry_gen_load`].
+    static WORDS_BY_VIEW: std::cell::RefCell<Vec<[(u32, u32, View); 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static FORGET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const TLS_VIEW_SLOTS: usize = 256;
+const TLS_ENTRY_SLOTS: usize = 2048;
+const TLS_WORDS_BUCKETS: usize = 512;
+
+/// Descriptor record template caching (RAZDA4A-XEN port), on by default:
+/// each table entry's generation is mirrored in a lock-free per-slot table
+/// ([`entry_gen_load`]), so a thread's cached `record -> view` and
+/// `view -> record` templates stay valid until *their own* entry is freed.
+/// Before, every [`forget`] (any released resource that had views) dropped
+/// every thread's cache at once through `FORGET_GEN`, and every view of a
+/// resource object written by the title took the `VIEWS` read lock.
+/// `VICTORY_DESC_TEMPLATE=0`: as before.
+fn desc_template() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_TEMPLATE").is_none_or(|v| v != "0"))
+}
+
+/// Per-entry generations of [`Views::list`], lock-free: chunks of
+/// `1 << GEN_CHUNK_SHIFT` made on first use, up to 16,777,216 entries
+/// (past that, lookups go through the lock as before). Written under the
+/// `VIEWS` write lock whenever an entry's generation is set; 0: unknown.
+const GEN_CHUNK_SHIFT: usize = 12;
+const GEN_CHUNK_SIZE: usize = 1 << GEN_CHUNK_SHIFT;
+const GEN_CHUNKS: usize = 4096;
+
+static ENTRY_GENS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>; GEN_CHUNKS] =
+    [const { std::sync::OnceLock::new() }; GEN_CHUNKS];
+
+#[inline]
+fn entry_gen_store(i: u32, generation: u32) {
+    let Some(chunk) = ENTRY_GENS.get((i as usize) >> GEN_CHUNK_SHIFT) else {
+        return;
+    };
+    let table = chunk.get_or_init(|| (0..GEN_CHUNK_SIZE).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+    table[(i as usize) & (GEN_CHUNK_SIZE - 1)].store(generation, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn entry_gen_load(i: u32) -> u32 {
+    ENTRY_GENS
+        .get((i as usize) >> GEN_CHUNK_SHIFT)
+        .and_then(std::sync::OnceLock::get)
+        .map_or(0, |table| table[(i as usize) & (GEN_CHUNK_SIZE - 1)].load(std::sync::atomic::Ordering::Acquire))
+}
+
+#[inline]
+fn tls_words_bucket(view: &View) -> usize {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<ViewHasher>::default().hash_one(view) as usize & (TLS_WORDS_BUCKETS - 1)
+}
+
+/// [`desc_template`]: the record words `view` had when this thread last
+/// named it, if its entry still has that generation.
+fn tls_words_get(view: &View) -> Option<[u32; 2]> {
+    let bucket = tls_words_bucket(view);
+    WORDS_BY_VIEW.with(|cell| {
+        let map = cell.borrow();
+        map.get(bucket)?
+            .iter()
+            .find(|(i, generation, v)| *generation != 0 && v == view && entry_gen_load(*i) == *generation)
+            .map(|&(i, generation, _)| [i, generation])
+    })
+}
+
+fn tls_words_put(view: View, [i, generation]: [u32; 2]) {
+    let bucket = tls_words_bucket(&view);
+    WORDS_BY_VIEW.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.is_empty() {
+            map.resize_with(TLS_WORDS_BUCKETS, || {
+                [(0, 0, View::Constant(0, 0)), (0, 0, View::Constant(0, 0))]
+            });
+        }
+        let ways = &mut map[bucket];
+        ways.swap(0, 1);
+        ways[0] = (i, generation, view);
+    });
+}
+
+/// [`desc_template`]: the view of table entry `i` at `generation`, as
+/// [`view_at`] gives it (`live`: what [`entry_gen_load`] found for `i`).
+fn tls_entry_view(i: u32, generation: u32, live: u32) -> Option<View> {
+    // A record of an entry freed (or reused) since is stale: no lock needed.
+    if live != 0 && live != generation {
+        return None;
+    }
+    let idx = (i as usize) & (TLS_ENTRY_SLOTS - 1);
+    if live == generation {
+        let cached = ENTRY_BY_SLOT.with(|cell| {
+            let map = cell.borrow();
+            let entry = map.get(idx)?;
+            (entry.0 == i && entry.1 == generation).then(|| entry.2.clone())
+        });
+        if cached.is_some() {
+            return cached;
+        }
+    }
+    let view = {
+        let views = views_read();
+        let (view, current) = views.list.get(i as usize)?;
+        (*current == generation).then(|| view.clone())?
+    };
+    // An entry's view never changes while its generation stays, so the
+    // pair names it for as long as `ENTRY_GENS` says it is live.
+    if live == generation {
+        ENTRY_BY_SLOT.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.is_empty() {
+                map.resize_with(TLS_ENTRY_SLOTS, || (0, 0, View::Constant(0, 0)));
+            }
+            map[idx] = (i, generation, view.clone());
+        });
+    }
+    Some(view)
+}
 
 #[inline]
 fn tls_view_idx(i: u32, generation: u32) -> usize {
@@ -1485,6 +1625,11 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether [`MADE_LATE`] may hold anything: lets [`make_waiting`] (before
+/// every submission) skip its lock when no texture was made since.
+#[cfg(windows)]
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
@@ -1493,6 +1638,8 @@ pub(crate) fn texture_made(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(resource);
+    // After the push: a `make_waiting` that sees the flag finds the texture.
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1525,6 +1672,11 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    // Cleared before the take: a texture noted after this is taken now or
+    // sets the flag again for the next call.
+    if !HAS_MADE_LATE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -1589,7 +1741,11 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let next = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = next;
+        // Records (and threads' cached templates) of the old generation
+        // go stale with it; no other entry's do.
+        entry_gen_store(i, next);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1601,6 +1757,7 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
+        0 if desc_template() => tls_entry_view(i, generation, entry_gen_load(i)),
         0 => {
             let fgen = FORGET_GEN.load(std::sync::atomic::Ordering::Acquire);
             let idx = tls_view_idx(i, generation);
@@ -2232,5 +2389,52 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn cached_view_templates_go_stale_only_with_their_own_entry() {
+        // Never dereferenced: views only name these.
+        let (a, b, c) = (0xdead_beef_1000usize, 0xdead_beef_2000usize, 0xdead_beef_3000usize);
+        let va = View::Shader(a, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        let vc = View::Shader(c, Some([3; 10]));
+        let [ia, ga] = words_for(va.clone());
+        let [ic, gc] = words_for(vc.clone());
+        assert_eq!(ga >> KIND_SHIFT, 0);
+        // The second of each is answered from this thread's templates.
+        for _ in 0..2 {
+            assert_eq!(view_at(ia, ga), Some(va.clone()));
+            assert_eq!(view_at(ic, gc), Some(vc.clone()));
+            assert_eq!(words_for(va.clone()), [ia, ga]);
+        }
+        assert_eq!(entry_gen_load(ia), ga);
+
+        // Releasing `a` makes only its records stale.
+        forget(a);
+        assert_eq!(view_at(ia, ga), None);
+        assert_ne!(entry_gen_load(ia), ga);
+        assert_eq!(view_at(ic, gc), Some(vc.clone()));
+        assert_eq!(words_for(vc.clone()), [ic, gc]);
+
+        // The same view written again is a new entry or generation, never
+        // the stale words the template held.
+        let again = words_for(va.clone());
+        assert_ne!(again, [ia, ga]);
+        assert_eq!(view_at(again[0], again[1]), Some(va.clone()));
+
+        // Another view may reuse a freed entry, under a new generation.
+        let vb = View::Shader(b, Some([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]));
+        let [ib, gb] = words_for(vb.clone());
+        assert_eq!(view_at(ib, gb), Some(vb.clone()));
+        assert_eq!(view_at(ib, gb), Some(vb));
+        assert_eq!(view_at(ia, ga), None);
+
+        forget(a);
+        forget(b);
+        forget(c);
+        assert_eq!(view_at(ib, gb), None);
+        assert_eq!(view_at(ic, gc), None);
+        assert_eq!(view_at(again[0], again[1]), None);
+        assert_ne!(words_for(vc.clone()), [ic, gc]);
+        forget(c);
     }
 }

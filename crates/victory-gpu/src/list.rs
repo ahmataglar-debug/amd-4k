@@ -341,17 +341,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     let cap = idle_limit();
-    {
+    // The pool is looked at once for the whole batch and filled once (it
+    // was locked twice a list, against every recording thread's
+    // `fresh_list`); lists let go of are destroyed outside the lock.
+    let (room, over) = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        while idle.0.len() > cap {
-            if let Some(Idle(_, bytes, _)) = idle.0.pop() {
-                idle.1 = idle.1.saturating_sub(bytes);
-            }
-        }
-    }
+        let over: Vec<Idle> = idle.0.drain(cap.min(idle.0.len())..).collect();
+        idle.1 = idle.1.saturating_sub(over.iter().map(|i| i.1).sum::<u64>());
+        (cap - idle.0.len(), over)
+    };
+    drop(over);
     if cap == 0 {
         return;
     }
+    let mut ready = Vec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -359,7 +362,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
+        if ready.len() >= room {
             host.give_prelude();
             continue;
         }
@@ -367,23 +370,35 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay (or refresh under VICTORY_ALLOCATOR_TRIM=1).
         host.reset();
         let bytes = host.scratch_kept();
+        ready.push((host, bytes));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut gone: Vec<Idle> = Vec::new();
+    let mut refused = Vec::new();
+    {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < cap && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                if n > 0 {
-                    let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                    idle.1 = idle.1.saturating_sub(gone.iter().map(|i| i.1).sum::<u64>());
-                    TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                    drop(idle);
-                    drop(gone);
-                }
+        for (host, bytes) in ready {
+            if idle.0.len() < cap && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(host, bytes, now));
+                idle.1 += bytes;
+            } else {
+                refused.push(host);
+            }
+        }
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            if n > 0 {
+                gone = idle.0.drain(..n).collect();
+                idle.1 = idle.1.saturating_sub(gone.iter().map(|i| i.1).sum::<u64>());
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
+    drop(refused);
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -2312,6 +2327,20 @@ pub(super) enum BarrierPlan {
     },
 }
 
+/// Where a barrier shape's bit is in [`barrier_groups_plan`]'s 1,024-bit
+/// set of logged shapes: the word (of 16) and the bit in it.
+#[cfg(windows)]
+fn shape_bit(shape: (u32, u32, u32, u32, u32)) -> (usize, u64) {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in [shape.0, shape.1, shape.2, shape.3, shape.4] {
+        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
+    }
+    // (murmur3's finalizer: every input bit reaches the top ten.)
+    let h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    let h = h ^ (h >> 33);
+    ((h >> 60) as usize, 1u64 << ((h >> 54) & 63))
+}
+
 /// Inspects Xbox Enhanced Barrier groups (`D3D12_BARRIER_GROUP`) to decide
 /// whether any barrier requires waiting for earlier shader UAV writes, and
 /// when `VICTORY_ENHANCED_BARRIERS=1` computes a scoped `D3D12_GLOBAL_BARRIER`
@@ -2414,6 +2443,13 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
         | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
 
     static SHAPES: std::sync::Mutex<Vec<(u32, u32, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    /// `SHAPES` holds all it logs: barriers no longer touch its lock (every
+    /// recording thread tried it for every barrier entry, all run long).
+    static SHAPES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Shapes already in `SHAPES`, a bit for each hash: a barrier of a known
+    /// shape skips the lock without it (a collision only skips a log line).
+    static SHAPES_SEEN: [std::sync::atomic::AtomicU64; 16] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 16];
     // 0: skipped_non_uav, 1: legacy_uav, 2: enhanced_global
     static COUNTS: [std::sync::atomic::AtomicU64; 3] = [
         std::sync::atomic::AtomicU64::new(0),
@@ -2440,12 +2476,19 @@ fn barrier_groups_plan_with(count: u32, groups: *const u8, enhanced_on: bool) ->
         for i in 0..g.num_barriers as usize {
             // SAFETY: within `g.num_barriers` entries of `g.barriers`.
             let head = unsafe { *g.barriers.add(i * stride).cast::<BarrierHead>() };
-            if let Ok(mut seen) = SHAPES.try_lock()
+            let shape = (g.kind, head.sync_before, head.sync_after, head.access_before, head.access_after);
+            let (word, bit) = shape_bit(shape);
+            if !SHAPES_FULL.load(std::sync::atomic::Ordering::Relaxed)
+                && SHAPES_SEEN[word].load(std::sync::atomic::Ordering::Relaxed) & bit == 0
+                && let Ok(mut seen) = SHAPES.try_lock()
                 && seen.len() < 32
             {
-                let shape = (g.kind, head.sync_before, head.sync_after, head.access_before, head.access_after);
+                SHAPES_SEEN[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
                 if !seen.contains(&shape) {
                     seen.push(shape);
+                    if seen.len() >= 32 {
+                        SHAPES_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     tracing::info!(
                         kind = g.kind,
                         sync_before = format_args!("{:#x}", head.sync_before),
@@ -2849,6 +2892,26 @@ mod tests {
         assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn barrier_shapes_spread_over_their_bit_set() {
+        let mut words = [0u64; 16];
+        for kind in 0..3u32 {
+            for n in 0..64u32 {
+                let shape = (kind, 1 << (n % 20), n, 1 << (n % 16), n * 3);
+                let (word, bit) = shape_bit(shape);
+                assert!(word < 16);
+                assert_eq!(bit.count_ones(), 1);
+                // The same shape always lands on the same bit.
+                assert_eq!(shape_bit(shape), (word, bit));
+                words[word] |= bit;
+            }
+        }
+        // 192 shapes do not all collide.
+        let set: u32 = words.iter().map(|w| w.count_ones()).sum();
+        assert!(set > 100, "{set} bits");
     }
 
     #[test]

@@ -76,19 +76,19 @@ $modeLabel = ''
 switch ($Mode) {
     '1' {
         $useEnhanced = '0'; $useThin = '0'; $quietLog = $true
-        $modeLabel = 'Series S 720p | GUNLUK OYUN (Ayna Fix + 512MB Shadow Pool + PC Kontroller + Sessiz Log)'
+        $modeLabel = 'Series S 720p | DAILY PLAY (12GB VRAM Safe + Mirror/Lighting Fixes + Quiet Log)'
     }
     '2' {
         $useEnhanced = '0'; $useThin = '0'; $quietLog = $false
-        $modeLabel = 'Series S 720p | LOGLU TEST (Mod 1 + Detayli FPS/Stutter Telemetrisi)'
+        $modeLabel = 'Series S 720p | DIAGNOSTIC PLAY (Mode 1 + Detailed FPS/Stutter Telemetry)'
     }
     '3' {
         $useEnhanced = '1'; $useThin = '0'; $quietLog = $false
-        $modeLabel = 'Series S 720p | ENHANCED BARRIERS TEST (Yeni EXE legal_state testi, Loglu)'
+        $modeLabel = 'Series S 720p | ENHANCED BARRIERS TEST (Verbose Log)'
     }
     '4' {
         $useEnhanced = '0'; $useThin = '1'; $quietLog = $false
-        $modeLabel = 'Series S 720p | CPU TEST (Mod 2 + THIN=1, 4 thread)'
+        $modeLabel = 'Series S 720p | CPU THIN TEST (Mode 2 + THIN=1, 4 threads)'
     }
 }
 
@@ -114,8 +114,17 @@ $envMap = [ordered]@{
     VICTORY_LAND_THREADS               = '4'
     VICTORY_LAND_SKIP                  = '1'
     VICTORY_TITLE_PRIORITIES           = '1'
-    VICTORY_GUARD_HOT                  = '0'
+    VICTORY_STORE_BESIDE               = '1'
+    VICTORY_GUARD_HOT                  = '50'
     VICTORY_GUARD_REST                 = '3000'
+    # --- Phase 2: CPU Lock, Write-Fault, Descriptor & Plane Upload Fixes ---
+    VICTORY_FAULT_UNLOCKED             = '1'
+    VICTORY_FAULT_ASK                  = '0'
+    VICTORY_PLANE_SAME                 = '1'
+    VICTORY_PLANE_PIN                  = '0'
+    VICTORY_BURY_ASIDE                 = '1'
+    VICTORY_DESC_TEMPLATE              = '1'
+    VICTORY_RUNS_AVX2                  = '1'
     VICTORY_REFRESH_FRONT              = '1'
     VICTORY_HEAP_WORKER                = '1'
     VICTORY_RESIDENCY                  = '1'
@@ -269,7 +278,7 @@ $envMap = [ordered]@{
     VICTORY_PAGE_WRITES                = '1'
     VICTORY_PIPELINE_WAIT_MS           = '35'
     VICTORY_PIPELINE_WORKERS           = '4'
-    VICTORY_PIPELINE_LOWEST            = '0'
+    VICTORY_PIPELINE_LOWEST            = '1'
     VICTORY_PIPELINE_LOW_MEMORY        = '1'
     VICTORY_LIBRARY_STORE_LATER        = '1'
     VICTORY_BURY_LAG                   = '16'
@@ -289,13 +298,13 @@ foreach ($k in $envMap.Keys) { Set-Item "Env:$k" $envMap[$k] }
 $env:RUST_LOG = if ($quietLog) { 'warn' } else { 'info' }
 
 Write-Host '=========================================================================='
-Write-Host "  VIctory-AMD Tuned  |  $modeLabel"
-Write-Host '  Target: Ryzen 5 7500F (6c/12t) + RX 6700 XT (12GB) + 32GB RAM'
-Write-Host '  YAYA MODU : WASD=Yuru | Fare=Kamera | Shift=Kos | Space=Zipla | F=Araca Bin'
-Write-Host '              LMB=Ates | RMB=Nisan | R=Reload | Tab/Q=Silah | E=Siper | F8=Imlec'
-Write-Host '  ARAC MODU : F ile araca binince otomatik acilir (CapsLock/F7 manuel degistirir)'
-Write-Host '              Sol ustte [DRIVE] / [FOOT] yazar | W=Gaz | S=Fren/Geri | A/D=Direksiyon'
-Write-Host '              Space=El Freni | E=Korna | LMB/RMB=Aractan Ates | F=In | Shift/Ctrl=Egim'
+Write-Host "  VIctory-AMD 12GB Tuned  |  $modeLabel"
+Write-Host '  Profile: 6-Core Ryzen + 12GB Radeon (RX 6700 XT) + 32GB RAM'
+Write-Host '  ON FOOT : WASD=Move | Mouse=Camera | Shift=Sprint | Space=Jump | F=Enter Vehicle'
+Write-Host '            LMB=Fire | RMB=Aim | R=Reload | Tab/Q=Weapon | E=Cover | F8=Cursor'
+Write-Host '  DRIVING : Auto-toggles on F (CapsLock/F7 manual toggle; HUD shows DRIVE / FOOT)'
+Write-Host '            W=Gas | S=Brake/Reverse | A/D=Steer | Space=Handbrake | E=Horn'
+Write-Host '            LMB/RMB=Drive-by | F=Exit Vehicle | Shift/Ctrl=Lean/Pitch'
 Write-Host "  Log: $logFile  (RUST_LOG=$($env:RUST_LOG))"
 Write-Host '=========================================================================='
 

@@ -926,47 +926,89 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Background reaper for retired D3D12 COM objects so synchronous
-/// `D3DKMTDestroyAllocation2` locks inside `bury()` (8–14 ms/frame measured in
-/// `land::stat::REST`) never stall the critical relay thread.
+/// Retired objects handed to the thread that drops them ([`bury`]), oldest
+/// first: dropping D3D12 objects there (`D3DKMTDestroyAllocation2` and the
+/// like, 8 to 14 ms a frame measured in `land::stat::REST`, 10 to 27 ms at a
+/// scene change) never stalls the landing and submitting threads.
 struct BuryQueue {
     batches: Mutex<std::collections::VecDeque<Vec<(u64, Retired)>>>,
     wake: std::sync::Condvar,
 }
 
-fn bury_queue() -> &'static BuryQueue {
-    static QUEUE: OnceLock<BuryQueue> = OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let q = QUEUE.get_or_init(|| BuryQueue {
-        batches: Mutex::new(std::collections::VecDeque::new()),
-        wake: std::sync::Condvar::new(),
-    });
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-bury".into()).spawn(|| {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-            // SAFETY: lowers only this background reaper thread's priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-            let q = QUEUE.get().expect("initialized above");
-            loop {
-                let batch = {
-                    let mut batches = q.batches.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(batch) = batches.pop_front() {
-                            break batch;
-                        }
-                        batches = q.wake.wait(batches).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                drop(batch);
-            }
-        });
-    });
-    q
+static BURY_QUEUE: BuryQueue = BuryQueue {
+    batches: Mutex::new(std::collections::VecDeque::new()),
+    wake: std::sync::Condvar::new(),
+};
+
+/// Whether retired objects are dropped by a thread of their own
+/// (`VICTORY_BURY_ASIDE=0`: by the caller, as before), which is started by
+/// the first asking. Off too when the thread cannot be started.
+///
+/// The caller is the thread that lands flights and tells the title the card
+/// is done, or the one that submits: some 20,000 slot references a frame are
+/// released there, and host copies whose release frees their memory, and at
+/// a scene's start the title's blocking waits for the next landing stood
+/// behind 10 to 27 ms of that. Dropped a little later is as safe as dropped
+/// now: nothing names these objects any more (and none of them is used by
+/// the thread that drops them, D3D12's objects being free-threaded).
+///
+/// The thread runs at the normal priority: at the helpers' (below normal)
+/// the caller's stalls came back, as what waits to be dropped piled up
+/// behind the frame's threads, and it holds the card's memory meanwhile.
+fn bury_aside() -> bool {
+    static ASIDE: OnceLock<bool> = OnceLock::new();
+    *ASIDE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let started = std::thread::Builder::new().name("victory-bury".into()).spawn(bury_aside_thread).is_ok();
+        if !started {
+            tracing::warn!("no thread to drop retired objects: dropped by the caller (VICTORY_BURY_ASIDE)");
+        }
+        started
+    })
 }
+
+/// The thread of [`bury_aside`]: drops what [`bury`] hands it, in order, for
+/// as long as the process lives (what waits when the process ends goes with
+/// it, as every object of the host's does).
+fn bury_aside_thread() {
+    loop {
+        let batch = {
+            let mut batches = BURY_QUEUE.batches.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(batch) = batches.pop_front() {
+                    break batch;
+                }
+                batches = BURY_QUEUE.wake.wait(batches).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // (Dropped with the queue's lock let go: a drop that retires more,
+        // or buries, takes it again.)
+        let _dropping = crate::timeline::span("retired objects dropped");
+        let n = batch.len() as u64;
+        drop(batch);
+        BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]); the most there were, and how often the caller dropped its own
+/// because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Past this many objects waiting for the thread that drops them, the caller
+/// drops its own, as before: what waits holds the card's memory, and a card
+/// at its budget cannot wait long for it. Some twelve frames' worth of what
+/// a frame retires (some 20,000 slot references); a quarter of foxhound's
+/// bound, for a 12 GB card that already stands past its budget.
+const BURY_MOST: u64 = 250_000;
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// those is dropped a little later than it could be. Dropped by a thread of
+/// their own ([`bury_aside`]) unless that one is far behind.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let mut ready = Vec::new();
@@ -980,18 +1022,28 @@ fn bury(finished: u64) {
     if ready.is_empty() {
         return;
     }
-    let q = bury_queue();
-    let inline = {
-        let mut batches = q.batches.lock().unwrap_or_else(|e| e.into_inner());
-        if batches.len() >= 16 {
-            Some(ready)
-        } else {
-            batches.push_back(ready);
-            q.wake.notify_one();
-            None
+    let aside = bury_aside();
+    if aside && BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST {
+        let n = ready.len() as u64;
+        // (Counted before it can be dropped, and so taken off after.)
+        let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+        BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+        BURY_QUEUE.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(ready);
+        BURY_QUEUE.wake.notify_one();
+        return;
+    }
+    if aside {
+        let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1000) {
+            tracing::info!(
+                times = n,
+                waiting = BURY_WAITING.load(Ordering::Relaxed),
+                most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+            );
         }
-    };
-    drop(inline);
+    }
+    drop(ready);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

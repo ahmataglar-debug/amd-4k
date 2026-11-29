@@ -17,24 +17,24 @@ if not "%PICK%"=="" goto :run
 :menu
 cls
 echo ==========================================================================
-echo   GTA VI - VIctory-AMD Tuned (Ryzen 5 7500F + RX 6700 XT 12GB + 32GB RAM)
+echo   GTA VI - VIctory-AMD 12GB Tuned (6-Core Ryzen + 12GB Radeon / RX 6700 XT)
 echo   In-game: F8 / Middle Click = Mouse Camera   ^|   F1 = Settings Menu
 echo ==========================================================================
 echo.
-echo   1. GUNLUK OYUN (ONERILEN - Ayna Fix + 512MB Shadow Pool + PC Kontroller + Sessiz Log)
-echo      (En akici mod: ENHANCED=0, 12GB VRAM headroom, RUST_LOG=warn)
+echo   1. DAILY PLAY (RECOMMENDED - 12GB VRAM Safe + Mirror/Lighting Fixes + Quiet Log)
+echo      (Smoothest mode: ENHANCED_BARRIERS=0, PC Mouse/KB controls, RUST_LOG=warn)
 echo.
-echo   2. LOGLU TEST: Mod 1 + Detayli FPS / Stutter Telemetrisi
-echo      (Yeni GitHub EXE'yi indirince takilma/FPS olcumu icin bunu 1 kez calistir)
+echo   2. DIAGNOSTIC PLAY: Mode 1 + Detailed FPS / Stutter Telemetry Log
+echo      (Run once after updating victory.exe to capture FPS/stutter metrics)
 echo.
-echo   3. ENHANCED BARRIERS TEST: Mod 2 + ENHANCED_BARRIERS=1
-echo      (Yeni EXE'deki legal_state yamasinin Enhanced Barriers ile test edilmesi)
+echo   3. ENHANCED BARRIERS TEST: Mode 2 + ENHANCED_BARRIERS=1
+echo      (Tests Enhanced Barriers with legal_state fixes; verbose log)
 echo.
-echo   4. CPU TEST: Mod 2 + THIN=1 (4 thread arka plan list cevirisi)
+echo   4. CPU THIN TEST: Mode 2 + THIN=1 (4 background list-translation threads)
 echo.
-echo   Q. Cikis
+echo   Q. Quit
 echo.
-choice /c 1234Q /n /m "Secim (1-4 veya Q): "
+choice /c 1234Q /n /m "Select option (1-4 or Q): "
 if errorlevel 5 goto :end
 if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
 
