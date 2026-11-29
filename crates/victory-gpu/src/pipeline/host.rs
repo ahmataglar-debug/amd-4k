@@ -400,8 +400,8 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
     /// A mesh pipeline with the amplification stage of `crate::launch`.
     pub(crate) launch: Option<Launch>,
-    /// True if any stage is one of the title's decoration bake pixel shaders
-    /// (`crate::draw::BAKE_PIXEL_SHADERS`); precomputed once at pipeline creation.
+    /// True if any stage is one of the title's decoration bake shaders
+    /// (`crate::draw::bake_shader`); precomputed once at pipeline creation.
     pub(crate) is_bake: bool,
     /// Precomputed per-root-table slot counts `(root_param, with_constants, all)`
     /// across this pipeline's stages (for `VICTORY_TABLE_STAGES=1`), avoiding a
@@ -410,9 +410,7 @@ pub(crate) struct HostPipeline {
 }
 
 fn precompute_is_bake(stages: &[Stage]) -> bool {
-    stages
-        .iter()
-        .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()))
+    stages.iter().any(|s| crate::draw::bake_shader(&s.shader))
 }
 
 fn precompute_stage_spans(stages: &[Stage]) -> Vec<(u8, u32, u32)> {

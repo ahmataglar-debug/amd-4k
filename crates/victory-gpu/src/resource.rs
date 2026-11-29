@@ -2297,6 +2297,13 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not used since: later looks pass it by (`used == 0`, no
+                // lock, not sorted into `by_age`) until a use makes its copy
+                // again and stamps it under this lock ([`hosted`]). Kept, it
+                // stayed idle and every look over the line sorted and locked
+                // it, finding nothing to let go: the sweep grew with the
+                // session (9 ms average, 58 ms worst; foxhound issue #12).
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
@@ -2634,9 +2641,54 @@ pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
     textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
 }
 
+/// Where a sampled host texture made on this thread may go while the card
+/// has no room ([`room`]) for new ones.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FillMode {
+    /// A new block or a committed texture, as with room.
+    Normal,
+    /// Only free space of card blocks already made ([`crate::pool::texture_in_holes`]):
+    /// no block grows, nothing goes to PC memory or `CreateCommittedResource`;
+    /// a texture no hole fits is put off ([`crate::pool::set_gate_deferred`]).
+    HolesOnly,
+    /// Free space of card blocks first (`VICTORY_PC_HOLES`), then PC L0 memory.
+    HolesThenPc,
+}
+
+/// Whether textures may still fill the free space of card blocks while the
+/// card is short of room and PC memory is not allowed or not available
+/// (`VICTORY_FULL_HOLES=0`: they wait, as before; default on).
+#[cfg(windows)]
+fn full_holes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_HOLES").is_none_or(|v| v != "0"))
+}
+
+/// Least free space of card blocks worth looking in (one block).
+#[cfg(windows)]
+const HOLES_WORTH: u64 = 16 << 20;
+
+/// How a texture is made while the card has no room ([`room`] false):
+/// `None`: not at all (it waits).
+#[cfg(windows)]
+pub(crate) fn fill_when_full(memory: Option<[u64; 4]>) -> Option<FillMode> {
+    if pc_room(memory) {
+        Some(FillMode::HolesThenPc)
+    } else if full_holes()
+        && crate::pool::on()
+        && crate::pool::holes_first()
+        && crate::pool::texture_room() >= HOLES_WORTH
+    {
+        Some(FillMode::HolesOnly)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 thread_local! {
-    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FILL: std::cell::Cell<FillMode> = const { std::cell::Cell::new(FillMode::Normal) };
     /// True when the last host texture created on this thread went into PC L0 memory.
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2760,22 +2812,22 @@ fn maybe_back_to_card(memory: Option<[u64; 4]>) {
     }
 }
 
-/// While it lives, sampled host textures created on this thread try existing
-/// card pool holes first (`VICTORY_PC_HOLES`) and fall back to PC L0 memory.
+/// While it lives, sampled host textures created on this thread are made
+/// as its [`FillMode`] says.
 #[cfg(windows)]
-pub(crate) struct InPc(bool);
+pub(crate) struct Fill(FillMode);
 
 #[cfg(windows)]
-impl InPc {
-    pub(crate) fn new() -> Self {
-        Self(IN_PC.replace(true))
+impl Fill {
+    pub(crate) fn new(mode: FillMode) -> Self {
+        Self(FILL.replace(mode))
     }
 }
 
 #[cfg(windows)]
-impl Drop for InPc {
+impl Drop for Fill {
     fn drop(&mut self) {
-        IN_PC.set(self.0);
+        FILL.set(self.0);
     }
 }
 
@@ -2828,6 +2880,12 @@ fn host_texture_as(
     // Clear any stale per-thread deferral flag so non-pooled textures (RTs, DSVs,
     // clear-value targets) can never inherit a previous call's deferral state.
     crate::pool::clear_gate_deferred();
+    let fill = FILL.get();
+    // Holes only: a reserved texture would take tiles of new memory (the
+    // caller then makes it the plain way, in a hole).
+    if fill == FillMode::HolesOnly && reserved {
+        return None;
+    }
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2871,7 +2929,9 @@ fn host_texture_as(
         }
         value
     });
-    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && (d.flags & PC_FLAGS) == 0;
+    let sampled_fill = !reserved && fills(desc) && clear_value.is_none() && (d.flags & PC_FLAGS) == 0;
+    let pc = fill == FillMode::HolesThenPc && sampled_fill;
+    let holes_only = fill == FillMode::HolesOnly;
     let heap = if pc {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -2898,13 +2958,14 @@ fn host_texture_as(
         // SAFETY: the description has the host layout, as below.
         let placed = unsafe {
             let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-            let in_holes = if pc && crate::pool::holes_first() {
+            let in_holes = if (pc || holes_only) && sampled_fill && crate::pool::holes_first() {
                 crate::pool::texture_in_holes(&host.device, (&raw const d).cast(), state)
             } else {
                 None
             };
             match in_holes {
                 Some(t) => Some((t, false)),
+                None if holes_only => None,
                 None if pc => crate::pool::texture_pc(&host.device, (&raw const d).cast(), state).map(|t| (t, true)),
                 None => crate::pool::texture(&host.device, (&raw const d).cast(), state).map(|t| (t, false)),
             }
@@ -2925,6 +2986,12 @@ fn host_texture_as(
             });
             return Some((t, true));
         }
+    }
+    // Holes only: no hole fits it (or it cannot be cut from a block at all).
+    // Put off, not refused: no new block, PC memory or committed texture.
+    if holes_only {
+        crate::pool::set_gate_deferred();
+        return None;
     }
     // When `VICTORY_POOL_GATE=1` deferred a speculative texture (or when an
     // 8+ MiB / XOR-swizzled / backoff texture skipped the pool), do NOT fall

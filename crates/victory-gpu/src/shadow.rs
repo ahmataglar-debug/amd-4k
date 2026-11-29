@@ -592,15 +592,31 @@ impl<T> SparePool<T> {
         self.trim_to(limit)
     }
 
+    /// Bytes parked in buckets of at most [`SMALL_SPARE`] bytes.
+    fn small_bytes(&self) -> u64 {
+        self.buckets
+            .range(..=SMALL_SPARE)
+            .map(|(&sz, q)| sz.saturating_mul(q.len() as u64))
+            .sum()
+    }
+
     fn trim_to(&mut self, limit: u64) -> u64 {
         let mut evicted = 0u64;
+        // Small buffers are kept while they hold at most a quarter of the
+        // limit (`keep_small_spares`): one returned 4 MiB buffer otherwise
+        // evicted the 64 oldest 64 KiB ones, each a synchronous
+        // `MakeResident` + `mapped()` miss on its next use (113k of 143k
+        // misses in a 26-minute run), for no more memory than it frees.
+        let mut small = if keep_small_spares() { self.small_bytes() } else { u64::MAX };
         while self.bytes > limit {
             // Evict the oldest idle buffer across size buckets (LRU) instead of
             // always destroying 512K/1M/2M-4M buckets and causing tens of
             // thousands of mid-size MakeResident+mapped() misses.
+            let small_too = small > limit / 4;
             let Some((oldest_size, _)) = self
                 .buckets
                 .iter()
+                .filter(|&(&sz, _)| small_too || sz > SMALL_SPARE)
                 .filter_map(|(&sz, q)| q.front().map(|&(seq, _)| (sz, seq)))
                 .min_by_key(|&(_, seq)| seq)
             else {
@@ -610,6 +626,9 @@ impl<T> SparePool<T> {
             if let Some(bucket) = self.buckets.get_mut(&oldest_size) {
                 if bucket.pop_front().is_some() {
                     self.bytes = self.bytes.saturating_sub(oldest_size);
+                    if oldest_size <= SMALL_SPARE && small != u64::MAX {
+                        small = small.saturating_sub(oldest_size);
+                    }
                     evicted += 1;
                 }
                 if bucket.is_empty() {
@@ -619,6 +638,17 @@ impl<T> SparePool<T> {
         }
         evicted
     }
+}
+
+/// Spare buffers of at most this size are evicted last ([`SparePool::trim_to`]).
+const SMALL_SPARE: u64 = 64 << 10;
+
+/// Whether spare pools evict their larger buffers before small ones that
+/// hold at most a quarter of the limit (`VICTORY_SHADOW_POOL_SMALL=0`: plain
+/// oldest-first; default on).
+fn keep_small_spares() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_POOL_SMALL").is_none_or(|v| v != "0"))
 }
 
 static SPARE_SHARED: Mutex<SparePool<SpareMapped>> = Mutex::new(SparePool::new());
@@ -1349,6 +1379,43 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{SMALL_SPARE, SparePool};
+
+    /// A large buffer given back evicts older large ones, not the small
+    /// ones (while those hold at most a quarter of the limit).
+    #[test]
+    fn large_evicted_before_small() {
+        const BIG: u64 = 4 << 20;
+        let limit = 8 << 20;
+        let mut pool = SparePool::<u32>::new();
+        for i in 0..8 {
+            assert_eq!(pool.give(SMALL_SPARE, i, limit), 0);
+        }
+        assert_eq!(pool.give(BIG, 100, limit), 0);
+        // Over the limit: the older big one goes, every small one stays.
+        assert_eq!(pool.give(BIG, 101, limit), 1);
+        assert_eq!(pool.small_bytes(), 8 * SMALL_SPARE);
+        assert_eq!(pool.take(BIG), Some(101));
+        assert_eq!(pool.take(BIG), None);
+        assert_eq!(pool.take(SMALL_SPARE), Some(7));
+    }
+
+    /// Small ones past a quarter of the limit go oldest first as before.
+    #[test]
+    fn small_over_quarter_evicted() {
+        let limit = 4 * SMALL_SPARE;
+        let mut pool = SparePool::<u32>::new();
+        for i in 0..4 {
+            assert_eq!(pool.give(SMALL_SPARE, i, limit), 0);
+        }
+        assert_eq!(pool.give(SMALL_SPARE, 4, limit), 1);
+        assert_eq!(pool.bytes, limit);
+        assert_eq!(pool.take_at_least(SMALL_SPARE, SMALL_SPARE).map(|(i, _)| i), Some(4));
+    }
 }
 
 #[cfg(test)]

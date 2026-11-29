@@ -220,9 +220,31 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+/// targets and name no texture in a table. (The last three: permutations
+/// foxhound found baking skin and clothes, issue #17.)
+const BAKE_PIXEL_SHADERS: [&str; 7] = [
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    "fa455c8a3c32577b",
+    "d126bcae5d5d8d26",
+    "fcee612943c008e0",
+];
+
+/// Geometry stages shared by every ped texture compositor / decoration bake
+/// permutation (the fullscreen-triangle ped baker `vertex 089d6271be6650ef`
+/// and the decoration projection `mesh d4111a6e6ea49d91`), catching pixel
+/// shader permutations beyond [`BAKE_PIXEL_SHADERS`] (ported from foxhound):
+/// a bake the pass before it missed baked whatever another texture's bytes
+/// were for the rest of the run (rainbow, blocky skin and clothes).
+const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
+
+/// Whether `shader` is a program of the title's decoration bake, by its hash.
+pub(crate) fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
+    let h = shader.hash.as_str();
+    BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+}
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -2682,7 +2704,10 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        let mut pc_room = crate::resource::pc_room(memory);
+        // How a texture is made while the card has no room: in free space
+        // of card blocks only, or there and then in PC memory
+        // ([`crate::resource::FillMode`]); `None`: it waits.
+        let mut full_fill = crate::resource::fill_when_full(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2986,12 +3011,12 @@ impl State {
                 qbatch.push(crate::descriptor::host::TextureOp::Done { index, write, again: None });
                 continue;
             }
-            let mut in_pc = false;
+            let mut fill = None;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                in_pc = !has_its_texture && pc_room;
-                if !has_its_texture && !in_pc {
+                fill = full_fill.filter(|_| !has_its_texture);
+                if !has_its_texture && fill.is_none() {
                     refused += 1;
                     if full_card_pass() {
                         qbatch.push(crate::descriptor::host::TextureOp::Held { index, write, due: frame + most });
@@ -3004,7 +3029,7 @@ impl State {
                     }
                     continue;
                 }
-                let n = if in_pc { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                let n = if fill.is_some() { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
                 if n == 1 || (n != 0 && n.is_multiple_of(500)) {
                     tracing::info!(
                         so_far = n,
@@ -3013,7 +3038,7 @@ impl State {
                     );
                 }
             }
-            let _in_pc = in_pc.then(crate::resource::InPc::new);
+            let _fill = fill.map(crate::resource::Fill::new);
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
@@ -3078,6 +3103,14 @@ impl State {
                     write,
                     due: frame + most,
                 });
+                // No hole fits it: counted as a refusal, so one pass does not
+                // search the holes again for every waiting slot.
+                if fill == Some(crate::resource::FillMode::HolesOnly) {
+                    refused += 1;
+                    if refused > 256 {
+                        break;
+                    }
+                }
                 continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
@@ -3257,11 +3290,11 @@ impl State {
                 batch.uploaded(bytes);
             }
             since_asked += bytes;
-            if (room || pc_room) && since_asked >= 32 << 20 {
+            if (room || full_fill.is_some()) && since_asked >= 32 << 20 {
                 since_asked = 0;
                 let mem = crate::host::host().and_then(|h| h.video_memory());
                 room = crate::resource::room(mem);
-                pc_room = crate::resource::pc_room(mem);
+                full_fill = crate::resource::fill_when_full(mem);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

@@ -177,10 +177,10 @@ $envMap = [ordered]@{
     VICTORY_MAP_THREADS                = '1'
     VICTORY_DSTORAGE_STAGING_MB        = '128'
     VICTORY_D3D12_DRED                 = 'faults'
-    # Keep screen-probe ray activation + RT resolve running (fixes violet/green grass & probe casts; foxhound #2)
-    VICTORY_KEEP_ACTIVATE_RAYS         = '1'
-    # Only skip 02384a60fda6f2d0 (decal-defrag compute pass: 5.6-11.8 ms/frame saved)
-    VICTORY_SKIP_COMPUTE_NAMES         = '02384a60fda6f2d0'
+    # Keep CS_ScreenProbes_ActivateRays + CS_RaytracingResolve + CS_RTDistantShadow skipped:
+    # enabling them triggers 150+ multi-second AMD RT PSO compiles (33->13 FPS) AND 16x16 white probe boxes!
+    VICTORY_KEEP_ACTIVATE_RAYS         = '0'
+    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow,02384a60fda6f2d0'
 
     # --- Faz 1: Copy-Back Kesintisi (21 MB -> ~0.6 MB/kare; kucuk exposure tamponlari korunur) ---
     VICTORY_GPU_BACK_MAX_KB            = '1024'
@@ -194,9 +194,9 @@ $envMap = [ordered]@{
 
     # --- Lighting / Exposure ---
     VICTORY_AMBIENT                    = '0.85'
-    VICTORY_AMBIENT_AIR                = '1.5'
+    VICTORY_AMBIENT_AIR                = '0.0'
     VICTORY_AMBIENT_REFLECT            = '0.50'
-    VICTORY_AMBIENT_FLOOR              = '0.08'
+    VICTORY_AMBIENT_FLOOR              = '0.12'
     VICTORY_AMBIENT_SETTLE             = '200,2.5,2.0'
     VICTORY_MIRROR_AMBIENT             = '1.0'
     VICTORY_LONG_LOOPS                 = '1'
@@ -224,11 +224,11 @@ $envMap = [ordered]@{
     VICTORY_MEMORY_CARD_MB             = '2048'
     VICTORY_CARD_BUFFERS_MIN_KB        = '64'
     VICTORY_CARD_BUFFERS_MB            = '768'
-    VICTORY_CARD_ROOM_FOR_TARGETS_MB   = '1536'
-    VICTORY_TEXTURE_ROOM_PERCENT       = '88'
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB   = '1024'
+    VICTORY_TEXTURE_ROOM_PERCENT       = '92'
     VICTORY_ROOM_REAL                  = '1'
     VICTORY_PC_HOLES                   = '1'
-    VICTORY_TEXTURES_IN_PC             = '1'
+    VICTORY_TEXTURES_IN_PC             = '0'
     VICTORY_TEXTURES_BACK              = '1'
     VICTORY_POOL_FULLEST               = '1'
     VICTORY_POOL_NO_GROW               = '1'
