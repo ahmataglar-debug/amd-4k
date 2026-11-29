@@ -1674,7 +1674,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A VRAM-gate deferral is temporary — do NOT poison `refused` forever
+            // (otherwise deferred textures stay permanently black for the whole run).
+            if !crate::pool::is_gate_deferred() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1778,21 +1782,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return true;
     }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used. When the texture pool is gated (`VICTORY_POOL_GATE=1`) and
-        // already holds >= 64 MiB of free space inside existing VRAM blocks,
-        // allow queued textures to fill those already-allocated slices without
-        // growing DXGI VRAM (eliminates 47k-texture deadlocks while hundreds
-        // of MB of pool blocks sit empty).
+        // Use raw DXGI VRAM usage (never subtracting fragmented `pool_free` bytes,
+        // which are still allocated in DXGI VRAM and caused 134% VRAM spills).
         Some([budget, used, ..]) => {
+            let cap = budget / 100 * room_percent();
             let pool_free = crate::pool::texture_room();
-            if crate::pool::on() && crate::pool::gate() && pool_free >= (64 << 20) {
+            if crate::pool::on() && crate::pool::gate() && pool_free >= (64 << 20) && used < cap {
                 return true;
             }
-            used.saturating_sub(pool_free) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            used.saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept())
+                < cap
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2136,8 +2136,7 @@ pub(crate) fn let_go_idle() {
         let critical_vram = matches!(
             memory,
             Some([budget, used, ..])
-                if budget > 0
-                    && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget) >= 93
+                if budget > 0 && (u128::from(used) * 100) / u128::from(budget) >= 93
         );
         if !critical_vram {
             return;
@@ -2146,8 +2145,7 @@ pub(crate) fn let_go_idle() {
     if let Some(vram_pct_gate) = crate::livecfg::get_u64(crate::livecfg::Key::TextureSweepVramPct)
         && let Some([budget, used, ..]) = memory
         && budget > 0
-        && (u128::from(used.saturating_sub(crate::pool::texture_room())) * 100) / u128::from(budget)
-            < u128::from(vram_pct_gate)
+        && (u128::from(used) * 100) / u128::from(budget) < u128::from(vram_pct_gate)
     {
         return;
     }
@@ -2156,9 +2154,7 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            let used = used + crate::shadow::card_room_kept() + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2612,6 +2608,9 @@ fn host_texture_as(
         return None;
     }
     let host = crate::host::host()?;
+    // Clear any stale per-thread deferral flag so non-pooled textures (RTs, DSVs,
+    // clear-value targets) can never inherit a previous call's deferral state.
+    crate::pool::clear_gate_deferred();
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2681,12 +2680,24 @@ fn host_texture_as(
             });
             return Some((t, true));
         }
-        // When `VICTORY_POOL_GATE=1` deferred a speculative texture because raw
-        // DXGI VRAM is already at >= 96%, do NOT fall back to CreateCommittedResource
-        // and spill VRAM over 100% into WDDM PCIe paging.
-        if crate::pool::take_gate_deferred() {
-            return None;
-        }
+    }
+    // When `VICTORY_POOL_GATE=1` deferred a speculative texture (or when an
+    // 8+ MiB / XOR-swizzled / backoff texture skipped the pool), do NOT fall
+    // through to `CreateCommittedResource` and spill VRAM past budget into WDDM paging.
+    if !reserved && fills(desc) && crate::pool::is_gate_deferred() {
+        return None;
+    }
+    let committed_est = footprint(desc).map_or(16 << 20, |f| f.size);
+    let speculative = crate::pool::SPECULATIVE.get()
+        || (crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get());
+    if !reserved
+        && fills(desc)
+        && speculative
+        && crate::pool::gate()
+        && !crate::pool::raw_vram_fits(crate::pool::gate_pct(), committed_est)
+    {
+        crate::pool::set_gate_deferred();
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     // When `VICTORY_SHOW_AFTER=1` or `VICTORY_HEAP_WORKER=1` defers descriptor
@@ -2744,6 +2755,8 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+    } else if !reserved {
+        crate::pool::note_vram_alloc(committed_est);
     }
     if !reserved
         && !defer_resident

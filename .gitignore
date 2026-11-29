@@ -83,6 +83,9 @@ Thumbs.db
 # Local runtime logs, launcher overrides, and shader captures
 /victory.local.cmd
 /HANDOFF.md
+/CLAUDE.md
+/AI_HANDOFF.md
+/.claude/
 victory_live*.log
 victory_gpu_profile.log
 *.log

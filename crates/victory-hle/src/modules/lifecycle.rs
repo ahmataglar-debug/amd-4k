@@ -231,6 +231,13 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    static NO_GHOST: std::sync::Once = std::sync::Once::new();
+    NO_GHOST.call_once(|| {
+        // Prevent DWM from replacing the game window with a "Not Responding" ghost
+        // window during heavy streaming stalls (which steals focus & drops mouse lock).
+        // SAFETY: plain process-wide Win32 call.
+        unsafe { wm::DisableProcessWindowsGhosting() };
+    });
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {

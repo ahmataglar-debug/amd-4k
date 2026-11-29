@@ -499,18 +499,23 @@ struct SpareMapped {
 unsafe impl Send for SpareMapped {}
 
 struct SparePool<T> {
-    buckets: BTreeMap<u64, Vec<T>>,
+    buckets: BTreeMap<u64, std::collections::VecDeque<(u64, T)>>,
     bytes: u64,
+    tick: u64,
 }
 
 impl<T> SparePool<T> {
     const fn new() -> Self {
-        Self { buckets: BTreeMap::new(), bytes: 0 }
+        Self {
+            buckets: BTreeMap::new(),
+            bytes: 0,
+            tick: 0,
+        }
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
         let bucket = self.buckets.get_mut(&size)?;
-        let item = bucket.pop()?;
+        let (_, item) = bucket.pop_back()?;
         self.bytes = self.bytes.saturating_sub(size);
         if bucket.is_empty() {
             self.buckets.remove(&size);
@@ -537,7 +542,9 @@ impl<T> SparePool<T> {
         if size == 0 || size > limit {
             return 1;
         }
-        self.buckets.entry(size).or_default().push(item);
+        self.tick = self.tick.wrapping_add(1);
+        let seq = self.tick;
+        self.buckets.entry(size).or_default().push_back((seq, item));
         self.bytes = self.bytes.saturating_add(size);
         self.trim_to(limit)
     }
@@ -545,19 +552,25 @@ impl<T> SparePool<T> {
     fn trim_to(&mut self, limit: u64) -> u64 {
         let mut evicted = 0u64;
         while self.bytes > limit {
-            // Always evict largest buckets first so hot 64 KiB `exact` buffers
-            // (99.84% of all misses) are never trimmed by rare larger allocations.
-            let Some((&largest, _)) = self.buckets.iter().next_back() else {
+            // Evict the oldest idle buffer across size buckets (LRU) instead of
+            // always destroying 512K/1M/2M-4M buckets and causing tens of
+            // thousands of mid-size MakeResident+mapped() misses.
+            let Some((oldest_size, _)) = self
+                .buckets
+                .iter()
+                .filter_map(|(&sz, q)| q.front().map(|&(seq, _)| (sz, seq)))
+                .min_by_key(|&(_, seq)| seq)
+            else {
                 self.bytes = 0;
                 break;
             };
-            if let Some(bucket) = self.buckets.get_mut(&largest) {
-                if bucket.pop().is_some() {
-                    self.bytes = self.bytes.saturating_sub(largest);
+            if let Some(bucket) = self.buckets.get_mut(&oldest_size) {
+                if bucket.pop_front().is_some() {
+                    self.bytes = self.bytes.saturating_sub(oldest_size);
                     evicted += 1;
                 }
                 if bucket.is_empty() {
-                    self.buckets.remove(&largest);
+                    self.buckets.remove(&oldest_size);
                 }
             }
         }
@@ -577,7 +590,7 @@ static POOL_DROP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Cap individual buffers parked in `SPARE_SHARED` at 4 MiB so common 2–4 MiB
 /// transient shadows are recycled without letting huge outliers hog capacity
-/// (`SparePool::trim_to` always evicts largest buckets first, protecting 64 KiB spares).
+/// (`SparePool::trim_to` evicts oldest idle buffers first across size buckets).
 const MAX_SPARE_SHARED_ITEM: u64 = 4 << 20;
 
 #[inline]
@@ -616,7 +629,11 @@ fn shared_pool_limit() -> u64 {
         let (crit_cap, press_cap) = if crate::residency::small_host_ram() {
             (64 << 20, 128 << 20)
         } else {
-            (128 << 20, 384 << 20)
+            // Keep a 256 MiB floor on 32 GiB+ hosts even under critical_commit:
+            // transient shadow buffers are immediately re-allocated on the next
+            // frame, so trimming below 256 MiB saves zero commit while causing
+            // tens of thousands of synchronous MakeResident + mapped() stalls.
+            (256 << 20, 384 << 20)
         };
         return if crate::residency::critical_commit() {
             custom.min(crit_cap)
@@ -630,7 +647,7 @@ fn shared_pool_limit() -> u64 {
         if crate::residency::small_host_ram() {
             32 << 20
         } else {
-            128 << 20
+            256 << 20
         }
     } else if crate::residency::pressured() {
         if crate::residency::small_host_ram() {

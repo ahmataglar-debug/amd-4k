@@ -271,9 +271,9 @@ Write-Host "  VIctory-AMD Tuned  |  $modeLabel"
 Write-Host '  Target: Ryzen 5 7500F (6c/12t) + RX 6700 XT (12GB) + 32GB RAM'
 Write-Host '  YAYA MODU : WASD=Yuru | Fare=Kamera | Shift=Kos | Space=Zipla | F=Araca Bin'
 Write-Host '              LMB=Ates | RMB=Nisan | R=Reload | Tab/Q=Silah | E=Siper | F8=Imlec'
-Write-Host '  ARAC MODU : CapsLock veya F7 ile ac/kapat (pencere basliginda [DRIVE] yazar!)'
-Write-Host '              W=Gaz | S=Fren/Geri | A/D veya Oklar=Direksiyon | Space=El Freni'
-Write-Host '              E=Korna | LMB=Aractan Ates | F=In | Shift/Ctrl=Motor/Ucak Egimi'
+Write-Host '  ARAC MODU : F ile araca binince otomatik acilir (CapsLock/F7 manuel degistirir)'
+Write-Host '              Sol ustte [DRIVE] / [FOOT] yazar | W=Gaz | S=Fren/Geri | A/D=Direksiyon'
+Write-Host '              Space=El Freni | E=Korna | LMB/RMB=Aractan Ates | F=In | Shift/Ctrl=Egim'
 Write-Host "  Log: $logFile  (RUST_LOG=$($env:RUST_LOG))"
 Write-Host '=========================================================================='
 

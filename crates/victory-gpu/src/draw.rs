@@ -2649,7 +2649,12 @@ impl State {
         }
         let baking = crate::texture::BAKING.get();
         let on_worker_pass = matches!(into, Into::Ahead(_));
-        if !room {
+        let gate_pct = u128::from(crate::pool::gate_pct());
+        let vram_high = matches!(
+            memory,
+            Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * gate_pct
+        );
+        if !room || vram_high {
             // Break the circular deadlock where mapped cutscene textures at the
             // head of the queue trip `refused` before older unmapped slots can
             // release `HostHeap::kept` references for `resource::let_go_idle`.
@@ -2991,9 +2996,20 @@ impl State {
             if defer_scope {
                 crate::resource::DEFER_RESIDENT_SCOPE.set(true);
             }
+            let prev_speculative = crate::pool::SPECULATIVE.replace(!baking);
+            crate::pool::clear_gate_deferred();
             let texture = crate::resource::host_resource(resource);
+            crate::pool::SPECULATIVE.set(prev_speculative);
             if defer_scope {
                 crate::resource::DEFER_RESIDENT_SCOPE.set(false);
+            }
+            if texture.is_none() && crate::pool::take_gate_deferred() {
+                qbatch.push(crate::descriptor::host::TextureOp::Held {
+                    index,
+                    write,
+                    due: frame + most,
+                });
+                continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {

@@ -92,7 +92,12 @@ fn fps_line() -> Option<String> {
     if tenths == 0 {
         return None;
     }
-    Some(format!("FPS: {:.1}", f64::from(tenths) / 10.0))
+    let mode = if crate::DRIVE_MODE_ACTIVE.load(Ordering::Relaxed) {
+        "  [DRIVE: W/S A/D]"
+    } else {
+        "  [FOOT | F/Caps]"
+    };
+    Some(format!("FPS: {:.1}{mode}", f64::from(tenths) / 10.0))
 }
 
 fn focused() -> bool {

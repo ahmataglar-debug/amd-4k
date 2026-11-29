@@ -27,7 +27,9 @@ static RAW_MOUSE_DX: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static RAW_MOUSE_DY: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
-static RAW_MOUSE_SEEN: AtomicBool = AtomicBool::new(false);
+static RAW_MOUSE_LAST_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static RAW_MOUSE_PACKETS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static LIVE_MOUSE_RX_BITS: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
@@ -49,7 +51,10 @@ pub(crate) fn mouse_camera_captured() -> bool {
 /// Accumulates relative hardware mouse motion received from our dedicated raw-input thread.
 #[cfg(windows)]
 fn push_raw_mouse_delta(dx: i32, dy: i32) {
-    RAW_MOUSE_SEEN.store(true, Ordering::Relaxed);
+    RAW_MOUSE_LAST_US.store(now(), Ordering::Relaxed);
+    if RAW_MOUSE_PACKETS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!("raw mouse input active (dedicated WM_INPUT thread)");
+    }
     if MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed) {
         RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
         RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
@@ -243,75 +248,131 @@ trait Source: Send {
 
 /// Maps accumulated relative mouse motion `(dx, dy)` over actual title frame
 /// interval `dt_secs` into frame-rate-independent Xbox right-stick deflection
-/// with responsive power curve, crisp stop decay, and radial GTA VI deadzone lift.
+/// with a sensor-noise gate (so GTA's vehicle follow-camera re-centres cleanly),
+/// leftover-count carry for fast flicks, real-`dt` scaling (no hitch whips),
+/// and radial inner-deadzone lift only above a deliberate motion threshold.
 #[cfg(any(windows, test))]
-fn mouse_camera_stick_dt(
-    prev: (f32, f32),
+#[allow(clippy::too_many_arguments)]
+fn mouse_camera_step(
+    prev_acc: (f32, f32),
+    prev_stick: (f32, f32),
     dx: i32,
     dy: i32,
     dt_secs: f32,
     sens_x: f32,
     sens_y: f32,
     invert_y: bool,
-) -> ((f32, f32), (f32, f32)) {
-    let dt = dt_secs.clamp(0.008, 0.120);
-    // ~1350 raw counts/sec at sens=1.0 reaches full right-stick turn rate,
-    // staying consistent across 10 FPS stutters and 60+ FPS gameplay alike.
-    const FULL_COUNTS_PER_SEC: f32 = 1350.0;
-    let map_axis = |delta: f32, sens: f32| -> f32 {
-        let vel = delta / dt;
-        let norm = (vel * sens / FULL_COUNTS_PER_SEC).clamp(-1.0, 1.0);
-        if norm == 0.0 {
+    drive_mode: bool,
+    deadzone: f32,
+    curve: f32,
+    noise_gate: i32,
+) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let gate = if drive_mode { noise_gate.max(4) } else { noise_gate };
+    let (dx, dy) = if dx.abs() + dy.abs() <= gate
+        && prev_stick.0.abs() < 0.05
+        && prev_stick.1.abs() < 0.05
+        && prev_acc.0.abs() < 1.0
+        && prev_acc.1.abs() < 1.0
+    {
+        (0, 0)
+    } else {
+        (dx, dy)
+    };
+
+    // Real frame `dt` up to 0.5 s prevents 3x camera whips on 240–360 ms stutters.
+    let dt = dt_secs.clamp(0.008, 0.500);
+    // ~2800 counts/sec at sens=1.0 reaches full right-stick turn rate without
+    // clipping medium/fast flicks on 800–1600 DPI gaming mice.
+    const FULL_COUNTS_PER_SEC: f32 = 2800.0;
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    let sx_rate = FULL_COUNTS_PER_SEC / sens_x.max(0.05);
+    let sy_rate = FULL_COUNTS_PER_SEC / sens_y.max(0.05);
+    let max_carry_x = sx_rate * 0.25;
+    let max_carry_y = sy_rate * 0.25;
+
+    let acc_x = (prev_acc.0 + dx as f32).clamp(-max_carry_x, max_carry_x);
+    let acc_y = (prev_acc.1 + dy as f32 * y_sign).clamp(-max_carry_y, max_carry_y);
+    let full_x = sx_rate * dt;
+    let full_y = sy_rate * dt;
+    let norm_x = (acc_x / full_x).clamp(-1.0, 1.0);
+    let norm_y = (acc_y / full_y).clamp(-1.0, 1.0);
+    let rem_x = acc_x - norm_x * full_x;
+    let rem_y = acc_y - norm_y * full_y;
+    let next_acc = (
+        if dx == 0 && rem_x.abs() < 0.5 { 0.0 } else { rem_x },
+        if dy == 0 && rem_y.abs() < 0.5 { 0.0 } else { rem_y },
+    );
+
+    let shape = |n: f32| {
+        if n == 0.0 {
             0.0
         } else {
-            norm.signum() * norm.abs().powf(0.72)
+            n.signum() * n.abs().powf(curve)
         }
     };
-    let y_sign = if invert_y { 1.0 } else { -1.0 };
-    let target_x = map_axis(dx as f32, sens_x);
-    let target_y = map_axis(dy as f32 * y_sign, sens_y);
+    let target_x = shape(norm_x);
+    let target_y = shape(norm_y);
 
-    // Frame-rate-independent exponential smoothing: snappy response while
-    // moving and crisp stop without floaty drift when the mouse halts.
-    let alpha_move = 1.0 - (-dt / 0.016_f32).exp();
-    let alpha_stop = 1.0 - (-dt / 0.010_f32).exp();
+    let alpha_move = 1.0 - (-dt / 0.014_f32).exp();
+    let alpha_stop = 1.0 - (-dt / 0.009_f32).exp();
     let smooth = |p: f32, t: f32| -> f32 {
         let next = if t != 0.0 {
             p + (t - p) * alpha_move
         } else {
             p * (1.0 - alpha_stop)
         };
-        if next.abs() < 0.012 { 0.0 } else { next }
+        if next.abs() < 0.015 { 0.0 } else { next }
     };
-    let sx = smooth(prev.0, target_x);
-    let sy = smooth(prev.1, target_y);
+    let sx = smooth(prev_stick.0, target_x);
+    let sy = smooth(prev_stick.1, target_y);
 
     let mag = (sx * sx + sy * sy).sqrt();
-    let out = if mag < 0.012 {
+    // Only lift past the inner deadzone for deliberate motion (>0.06); tiny
+    // residuals output exact 0 so the camera stays rock-steady and auto-follows.
+    const LIFT_THRESHOLD: f32 = 0.06;
+    let out = if mag <= LIFT_THRESHOLD {
         (0.0, 0.0)
     } else {
-        const DEADZONE: f32 = 0.18;
-        let lifted = (DEADZONE + (1.0 - DEADZONE) * mag.min(1.0)).min(1.0);
+        let t = ((mag - LIFT_THRESHOLD) / (1.0 - LIFT_THRESHOLD)).min(1.0);
+        let dz = deadzone.clamp(0.0, 0.45);
+        let lifted = (dz + (1.0 - dz) * t).min(1.0);
         let scale = lifted / mag;
         ((sx * scale).clamp(-1.0, 1.0), (sy * scale).clamp(-1.0, 1.0))
     };
-    ((sx, sy), out)
+    (next_acc, (sx, sy), out)
 }
 
-/// Smooth analog steering ramp for keyboard Driving Mode (`A`/`D` or `Left`/`Right`):
-/// jumps past the steering deadzone immediately on press or counter-steer, ramps to
-/// full lock over ~150 ms for controlled lane corrections, and snaps to 0 on release.
-fn steer_ramp(current: f32, target: f32, dt_secs: f32) -> f32 {
+/// Optional steering ramp time in ms (`VICTORY_STEER_RAMP_MS`, default 40 ms;
+/// 0 = instant digital lock so we don't stack lag on GTA's own steering filter).
+fn steer_ramp_ms() -> f32 {
+    static MS: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_STEER_RAMP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(40.0)
+    });
+    *MS
+}
+
+/// Crisp analog steering ramp for keyboard Driving Mode (`A`/`D` or `Left`/`Right`):
+/// jumps past deadzone immediately on press or counter-steer, reaches full lock in
+/// `ramp_ms` (default 40 ms), and snaps back to 0 on release.
+fn steer_ramp(current: f32, target: f32, dt_secs: f32, ramp_ms: f32) -> f32 {
     if target == 0.0 {
         return 0.0;
     }
     let sign = target.signum();
+    if ramp_ms <= 1.0 {
+        return sign;
+    }
     let base = if current * sign <= 0.0 {
-        0.35 * sign
+        0.45 * sign
     } else {
         current
     };
-    let step = dt_secs.clamp(0.004, 0.100) * 4.4 * sign;
+    let rate = 0.55 / (ramp_ms / 1000.0);
+    let step = dt_secs.clamp(0.004, 0.100) * rate * sign;
     (base + step).clamp(-1.0, 1.0)
 }
 
@@ -354,7 +415,7 @@ fn fallback_for_mode(
     if drive {
         let steer_right = if on(b'D') != 0.0 || on(0x27) != 0.0 { 1.0 } else { 0.0 };
         let steer_left = if on(b'A') != 0.0 || on(0x25) != 0.0 { 1.0 } else { 0.0 };
-        let steer_x = steer_ramp(prev_steer_x, steer_right - steer_left, dt_secs);
+        let steer_x = steer_ramp(prev_steer_x, steer_right - steer_left, dt_secs, steer_ramp_ms());
         // LShift / LCtrl control bike lean & aircraft/boat pitch without fighting A/D steering.
         let pitch_y = on(0xA0) - on(0xA2);
         let mut buttons = DRIVE_BUTTONS
@@ -620,6 +681,13 @@ struct Event {
 struct Slot {
     connected: bool,
     sequence: u64,
+    /// Last reading sequence handed to the title via `current_reading` (for pad
+    /// tap latching & collapsing unseen intermediate readings so edge detection
+    /// via `previous_reading(current)` never drops button presses).
+    handed: u64,
+    /// Button bits newly pressed since `handed` that must survive until the
+    /// title observes them in a `current_reading` call.
+    latch: u32,
     history: VecDeque<Ref>,
 }
 
@@ -773,7 +841,20 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // Re-read the live mouse right stick *while holding the state lock* (P1-1)
+        // so the poll thread can never overwrite a fresher `current_reading` sample.
+        #[allow(unused_mut)]
+        let mut mouse_pad = mouse_pad;
+        #[cfg(windows)]
+        if MOUSE_CAMERA_CAPTURED.load(Ordering::Relaxed) {
+            mouse_pad.right_x = f32::from_bits(LIVE_MOUSE_RX_BITS.load(Ordering::Relaxed));
+            mouse_pad.right_y = f32::from_bits(LIVE_MOUSE_RY_BITS.load(Ordering::Relaxed));
+        }
+        static TITLE_KEYBOARD: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_TITLE_KEYBOARD").is_none_or(|v| v != "0")
+        });
         let kb_pad = fallback(&keys);
+        let title_keys = if *TITLE_KEYBOARD { keys } else { Vec::new() };
         let stand_in = merged(kb_pad, mouse_pad);
         if one_pad {
             let non_mouse = pads.into_iter().flatten().fold(kb_pad, merged);
@@ -784,7 +865,7 @@ impl State {
             }
             let pad = merged(non_mouse, mouse_pad);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             return events;
         }
         #[cfg(windows)]
@@ -798,12 +879,15 @@ impl State {
         }
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         events
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
-    /// the device came or went.
+    /// the device came or went. For gamepads, latches newly pressed buttons
+    /// until the title reads them and collapses unseen intermediate readings
+    /// so `previous_reading(current)` always points to the last reading the
+    /// title actually saw (prevents dropped taps when mouse/steering moves).
     fn update(
         &mut self,
         devices: &[Device; DEVICES],
@@ -815,9 +899,37 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        let value = value.map(|v| match v {
+            Value::Pad(mut pad) if slot.handed != 0 => {
+                let handed_buttons = slot
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|r| r.sequence == slot.handed)
+                    .and_then(|r| match r.value {
+                        Value::Pad(p) => Some(p.buttons),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                slot.latch |= pad.buttons & !handed_buttons;
+                pad.buttons |= slot.latch;
+                Value::Pad(pad)
+            }
+            other => other,
+        });
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
+            // Collapse an intermediate pad reading the title never observed so
+            // `previous_reading(current)` stays anchored on `slot.handed`.
+            if matches!(value, Value::Pad(_))
+                && slot.handed != 0
+                && slot.history.back().is_some_and(|r| {
+                    r.sequence > slot.handed && r.refs.load(Ordering::Relaxed) == 1
+                })
+            {
+                slot.history.pop_back();
+            }
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();
@@ -833,6 +945,10 @@ impl State {
         }
         if was != slot.connected {
             tracing::info!(device = index, kind = kind(index), connected = !was, "input device");
+            if !slot.connected {
+                slot.handed = 0;
+                slot.latch = 0;
+            }
             if index == MOUSE && !slot.connected {
                 slot.history.clear();
             }
@@ -945,7 +1061,6 @@ extern "system" fn current_reading(
     } else {
         None
     };
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut state = hub.state();
     #[cfg(windows)]
     if let Some((rx, ry)) = sampled_mouse
@@ -983,22 +1098,31 @@ extern "system" fn current_reading(
     let found = if device.is_null() {
         (0..DEVICES)
             .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
+            .filter_map(|i| newest(i).map(|r| (i, r)))
+            .max_by_key(|(_, r)| r.timestamp)
     } else {
         match hub.index(device) {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
+            Some(i) => newest(i).map(|r| (i, r)),
         }
     };
+    let handed = found.map(|(i, r)| (i, r.sequence));
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
-        sequence = found.map(|r| r.sequence),
+        sequence = handed.map(|(_, seq)| seq),
         "current reading"
     );
-    hand(out, found)
+    let hr = hand(out, found.map(|(_, r)| r));
+    if hr == S_OK
+        && let Some((idx, seq)) = handed
+        && self::kind(idx) == GAMEPAD_KIND
+    {
+        state.slots[idx].handed = seq;
+        state.slots[idx].latch = 0;
+    }
+    hr
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1494,9 +1618,9 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC, GetClientRect,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, MSG,
-        SetCursorPos, SetWindowLongPtrW, WM_INPUT,
+        ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC,
+        GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, MSG, SetCursorPos, SetWindowLongPtrW, WM_INPUT,
     };
     use windows_sys::core::w;
 
@@ -1518,11 +1642,13 @@ mod host {
 
     struct MouseCameraSampler {
         last: Option<Instant>,
+        acc: (f32, f32),
         stick: (f32, f32),
     }
 
     static MOUSE_SAMPLER: Mutex<MouseCameraSampler> = Mutex::new(MouseCameraSampler {
         last: None,
+        acc: (0.0, 0.0),
         stick: (0.0, 0.0),
     });
 
@@ -1555,16 +1681,76 @@ mod host {
         *INVERT_Y
     }
 
+    fn mouse_deadzone() -> f32 {
+        static DZ: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_DEADZONE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.0..=0.45).contains(v))
+                .unwrap_or(0.18)
+        });
+        *DZ
+    }
+
+    fn mouse_curve() -> f32 {
+        static CURVE: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_CURVE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.3..=2.0).contains(v))
+                .unwrap_or(0.78)
+        });
+        *CURVE
+    }
+
+    fn mouse_noise_gate() -> i32 {
+        static NOISE: LazyLock<i32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_NOISE")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|v| (0..=20).contains(v))
+                .unwrap_or(2)
+        });
+        *NOISE
+    }
+
     pub(super) fn reset_mouse_camera_sampler() {
         let mut s = lock(&MOUSE_SAMPLER);
         s.last = None;
+        s.acc = (0.0, 0.0);
         s.stick = (0.0, 0.0);
     }
 
+    /// Zeroes stale mouse-stick output if the title stopped calling `current_reading`
+    /// (loading screen, pause): after 250 ms clears the stick carry/output without
+    /// discarding in-flight raw deltas during gameplay stutters (100–500 ms), and
+    /// after 750 ms discards accumulated raw deltas too so pauses never burst on resume.
+    fn decay_stale_mouse_camera() {
+        let mut s = lock(&MOUSE_SAMPLER);
+        let Some(elapsed) = s.last.map(|prev| prev.elapsed()) else {
+            return;
+        };
+        if elapsed > Duration::from_millis(250) {
+            s.acc = (0.0, 0.0);
+            s.stick = (0.0, 0.0);
+            LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
+            LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
+        }
+        if elapsed > Duration::from_millis(750) {
+            RAW_MOUSE_DX.store(0, Ordering::Relaxed);
+            RAW_MOUSE_DY.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// True if hardware `WM_INPUT` packets arrived within the last 2 seconds.
+    fn raw_mouse_fresh() -> bool {
+        let last = RAW_MOUSE_LAST_US.load(Ordering::Relaxed);
+        last != 0 && now().saturating_sub(last) <= 2_000_000
+    }
+
     /// Drains hardware raw mouse deltas on the title's actual frame read,
-    /// computing frame-rate-independent right-stick velocity so low-FPS or
-    /// stuttered frames never decay mouse motion to zero between reads.
-    /// Returns `Some((right_x, right_y))` when a new frame sample was taken.
+    /// computing frame-rate-independent right-stick velocity with noise gating
+    /// and leftover-count carry. Returns `Some((right_x, right_y))` on a fresh sample.
     pub(super) fn sample_mouse_camera_on_read() -> Option<(f32, f32)> {
         let mut s = lock(&MOUSE_SAMPLER);
         let now = Instant::now();
@@ -1579,7 +1765,8 @@ mod host {
         s.last = Some(now);
         let dx = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
         let dy = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
-        let (next_state, (rx, ry)) = mouse_camera_stick_dt(
+        let (next_acc, next_stick, (rx, ry)) = mouse_camera_step(
+            s.acc,
             s.stick,
             dx,
             dy,
@@ -1587,8 +1774,13 @@ mod host {
             mouse_sens_x(),
             mouse_sens_y(),
             mouse_invert_y(),
+            DRIVE_MODE.load(Ordering::Relaxed),
+            mouse_deadzone(),
+            mouse_curve(),
+            mouse_noise_gate(),
         );
-        s.stick = next_state;
+        s.acc = next_acc;
+        s.stick = next_stick;
         LIVE_MOUSE_RX_BITS.store(rx.to_bits(), Ordering::Relaxed);
         LIVE_MOUSE_RY_BITS.store(ry.to_bits(), Ordering::Relaxed);
         Some((rx, ry))
@@ -1624,7 +1816,8 @@ mod host {
                     push_raw_mouse_delta(mouse.lLastX, mouse.lLastY);
                 }
             }
-            return 0;
+            // Per Win32 docs, `RIM_INPUT` messages must still be forwarded to
+            // `DefWindowProcW` so the system can clean up the raw-input packet.
         }
         // SAFETY: standard default message processing for our message-only window.
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -1737,12 +1930,35 @@ mod host {
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         previous_cursor: Option<(i32, i32)>,
+        fallback_cursor: Option<(i32, i32)>,
+        fallback_seen_move: bool,
         mouse: MouseState,
         camera_captured: bool,
         user_unlocked: bool,
         toggle_held: bool,
         drive_toggle_held: bool,
+        enter_vehicle_held: bool,
         clipped_bounds: Option<[i32; 4]>,
+    }
+
+    fn foreground_class_and_pid() -> (u32, String) {
+        // SAFETY: plain Win32 queries on the current foreground HWND.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return (0, String::from("<none>"));
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+            let class = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                String::from("<unknown>")
+            };
+            (pid, class)
+        }
     }
 
     fn window_screen_rect(window: HWND) -> Option<(RECT, POINT)> {
@@ -1812,9 +2028,15 @@ mod host {
             let mut down = scripted();
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
+                // mouse buttons (below 0x08). Filter our own wrapper hotkeys
+                // (CapsLock=0x14, F1=0x70, F7=0x76, F8=0x77) so they never leak
+                // into the title's keyboard device.
                 let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|&vk| {
+                        !(0x10..=0x12).contains(&vk)
+                            && !matches!(vk, 0x14 | 0x70 | 0x76 | 0x77)
+                            && !down.contains(&vk)
+                    })
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
@@ -1876,6 +2098,9 @@ mod host {
             static AUTO_CAPTURE: LazyLock<bool> = LazyLock::new(|| {
                 std::env::var_os("VICTORY_MOUSE_AUTO_CAPTURE").is_none_or(|v| v != "0")
             });
+            static AUTO_DRIVE_F: LazyLock<bool> = LazyLock::new(|| {
+                std::env::var_os("VICTORY_DRIVE_AUTO_F").is_none_or(|v| v != "0")
+            });
             if !*ENABLED {
                 return PadState::default();
             }
@@ -1887,6 +2112,8 @@ mod host {
                 if self.camera_captured {
                     self.camera_captured = false;
                     self.clipped_bounds = None;
+                    self.fallback_cursor = None;
+                    self.fallback_seen_move = false;
                     MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
                     unclip_cursor();
                     RAW_MOUSE_DX.store(0, Ordering::Relaxed);
@@ -1894,21 +2121,29 @@ mod host {
                     LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
                     LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
                     reset_mouse_camera_sampler();
+                    let (fg_pid, fg_class) = foreground_class_and_pid();
                     tracing::info!(
                         menu_open,
+                        fg_pid,
+                        fg_class = %fg_class,
                         "mouse camera capture released (window lost focus or menu opened)"
                     );
                 } else if release_req {
                     self.clipped_bounds = None;
+                    self.fallback_cursor = None;
+                    self.fallback_seen_move = false;
                     unclip_cursor();
                 }
                 self.toggle_held = false;
                 self.drive_toggle_held = false;
+                self.enter_vehicle_held = false;
                 return PadState::default();
             };
             if release_req && self.camera_captured {
                 self.camera_captured = false;
                 self.clipped_bounds = None;
+                self.fallback_cursor = None;
+                self.fallback_seen_move = false;
                 MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
                 unclip_cursor();
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
@@ -1917,8 +2152,8 @@ mod host {
                 LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
                 reset_mouse_camera_sampler();
             }
-            // CapsLock or F7 toggles GTA V PC driving mode (W=Gas RT, S=Brake/Rev LT,
-            // A/D + Left/Right=Smooth Steer, Space=Handbrake RB, E=Horn L3, LMB=Drive-by LB).
+            // CapsLock or F7 toggles GTA V PC driving mode manually (W=Gas RT, S=Brake/Rev LT,
+            // A/D + Left/Right=Steer, Space=Handbrake RB, E=Horn L3, LMB/RMB=Drive-by LB).
             // SAFETY: plain key-state queries.
             let drive_down = unsafe {
                 GetAsyncKeyState(i32::from(VK_F7)) < 0 || GetAsyncKeyState(VK_CAPSLOCK) < 0
@@ -1929,7 +2164,8 @@ mod host {
                 DRIVE_STEER_X_BITS.store(0, Ordering::Relaxed);
                 tracing::info!(
                     driving_mode = on,
-                    "PC driving mode (W=Gas, S=Brake/Rev, A/D=Steer, Space=Handbrake, LMB=Drive-by) toggled (CapsLock / F7)"
+                    trigger = "manual",
+                    "PC driving mode toggled (CapsLock / F7)"
                 );
             }
             self.drive_toggle_held = drive_down;
@@ -1943,6 +2179,8 @@ mod host {
             if toggle_down && !self.toggle_held {
                 self.camera_captured = !self.camera_captured;
                 self.user_unlocked = !self.camera_captured;
+                self.fallback_cursor = None;
+                self.fallback_seen_move = false;
                 MOUSE_CAMERA_CAPTURED.store(self.camera_captured, Ordering::Relaxed);
                 MOUSE_CAPTURE_REQUESTED.store(false, Ordering::Relaxed);
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
@@ -1977,6 +2215,8 @@ mod host {
             if !self.camera_captured && (clicked || (*AUTO_CAPTURE && !self.user_unlocked)) {
                 self.camera_captured = true;
                 self.user_unlocked = false;
+                self.fallback_cursor = None;
+                self.fallback_seen_move = false;
                 MOUSE_CAMERA_CAPTURED.store(true, Ordering::Relaxed);
                 RAW_MOUSE_DX.store(0, Ordering::Relaxed);
                 RAW_MOUSE_DY.store(0, Ordering::Relaxed);
@@ -1999,19 +2239,29 @@ mod host {
                 return PadState::default();
             }
             if !self.camera_captured {
+                self.enter_vehicle_held = false;
                 return PadState::default();
             }
-            // SAFETY: plain foreground window check.
-            if unsafe { GetForegroundWindow() != window } {
-                self.camera_captured = false;
-                self.clipped_bounds = None;
-                MOUSE_CAMERA_CAPTURED.store(false, Ordering::Relaxed);
-                LIVE_MOUSE_RX_BITS.store(0, Ordering::Relaxed);
-                LIVE_MOUSE_RY_BITS.store(0, Ordering::Relaxed);
-                reset_mouse_camera_sampler();
-                unclip_cursor();
-                return PadState::default();
+            // Pressing F (enter/exit vehicle) during captured gameplay auto-toggles
+            // driving mode unless `VICTORY_DRIVE_AUTO_F=0` (`CapsLock`/`F7` overrides).
+            if *AUTO_DRIVE_F {
+                // SAFETY: plain key-state query for F (enter/exit vehicle = Xbox Y).
+                let f_down = unsafe { GetAsyncKeyState(i32::from(b'F')) } < 0;
+                if f_down && !self.enter_vehicle_held {
+                    let on = !DRIVE_MODE.fetch_xor(true, Ordering::Relaxed);
+                    victory_gpu::DRIVE_MODE_ACTIVE.store(on, Ordering::Relaxed);
+                    DRIVE_STEER_X_BITS.store(0, Ordering::Relaxed);
+                    tracing::info!(
+                        driving_mode = on,
+                        trigger = "F",
+                        "PC driving mode auto-toggled on F (CapsLock/F7 corrects if needed)"
+                    );
+                }
+                self.enter_vehicle_held = f_down;
             }
+            // Zero stale camera deflection if the title stopped polling >100 ms (loading/menu).
+            decay_stale_mouse_camera();
+
             let Some((screen, center)) = window_screen_rect(window) else {
                 return PadState::default();
             };
@@ -2021,7 +2271,9 @@ mod host {
                 let _ = unsafe { ClipCursor(&screen) };
                 self.clipped_bounds = Some(bounds);
             }
-            if RAW_MOUSE_SEEN.load(Ordering::Relaxed) {
+            if raw_mouse_fresh() {
+                self.fallback_cursor = None;
+                self.fallback_seen_move = false;
                 // Re-center the hidden cursor only when it approaches the client edge
                 // rather than calling SetCursorPos 125 times/sec from a worker thread.
                 let mut point = POINT::default();
@@ -2039,18 +2291,39 @@ mod host {
                     }
                 }
             } else {
-                // Fallback if Raw Input registration failed: feed cursor deltas into
-                // the same frame-dt accumulator drained on title reads.
+                // Fallback if Raw Input has not delivered packets in >2 s (e.g. RDP/Parsec):
+                // re-center silently on entry (no phantom whip when a mouse sits still for 2 s)
+                // and only inject genuine cursor movement if WM_INPUT remains absent.
                 let mut point = POINT::default();
                 // SAFETY: local output struct.
                 if unsafe { GetCursorPos(&mut point) } != 0 {
-                    let dx = point.x - center.x;
-                    let dy = point.y - center.y;
-                    if dx != 0 || dy != 0 {
-                        RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
-                        RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
-                        // SAFETY: re-center cursor inside the focused game window.
-                        let _ = unsafe { SetCursorPos(center.x, center.y) };
+                    match self.fallback_cursor {
+                        None => {
+                            // SAFETY: center point inside our focused window.
+                            let _ = unsafe { SetCursorPos(center.x, center.y) };
+                            self.fallback_cursor = Some((center.x, center.y));
+                            self.fallback_seen_move = false;
+                        }
+                        Some((px, py)) => {
+                            let dx = point.x - px;
+                            let dy = point.y - py;
+                            if (dx != 0 || dy != 0) && !raw_mouse_fresh() {
+                                if RAW_MOUSE_PACKETS.load(Ordering::Relaxed) > 0
+                                    && !self.fallback_seen_move
+                                {
+                                    // Give dedicated WM_INPUT thread 1 poll (~8 ms) to wake up
+                                    // after idle stillness so real hardware never double-counts.
+                                    self.fallback_seen_move = true;
+                                    self.fallback_cursor = Some((point.x, point.y));
+                                } else {
+                                    RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+                                    RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+                                    // SAFETY: re-center cursor inside the focused game window.
+                                    let _ = unsafe { SetCursorPos(center.x, center.y) };
+                                    self.fallback_cursor = Some((center.x, center.y));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2067,16 +2340,16 @@ mod host {
             if xb2 {
                 buttons |= B;
             }
-            if drive && lmb {
-                // In Driving Mode, LMB fires drive-by weapons (LB) so it never fights W=RT gas.
+            if drive && (lmb || rmb) {
+                // In Driving Mode, LMB/RMB aim & fire drive-by weapons (LB) so aiming
+                // never slams the brakes (LT) or fights W=RT gas.
                 buttons |= LEFT_SHOULDER;
             }
+            // Right stick is merged under `State::poll`'s lock (P1-1) to eliminate races.
             PadState {
                 buttons,
-                left_trigger: if rmb { 1.0 } else { 0.0 },
+                left_trigger: if !drive && rmb { 1.0 } else { 0.0 },
                 right_trigger: if !drive && lmb { 1.0 } else { 0.0 },
-                right_x: f32::from_bits(LIVE_MOUSE_RX_BITS.load(Ordering::Relaxed)),
-                right_y: f32::from_bits(LIVE_MOUSE_RY_BITS.load(Ordering::Relaxed)),
                 ..Default::default()
             }
         }
@@ -2607,25 +2880,72 @@ mod tests {
     }
 
     #[test]
-    fn mouse_camera_stick_lifts_deadzone_and_decays_to_zero() {
-        // Steady 500 counts/sec across 60 FPS (16 ms) and 20 FPS (50 ms) produces
-        // consistent deadzone-lifted turn velocity instead of decaying to zero.
-        let (st60, (rx60, ry60)) = mouse_camera_stick_dt((0.0, 0.0), 8, -4, 0.016, 1.0, 1.0, false);
-        let (st20, (rx20, ry20)) = mouse_camera_stick_dt((0.0, 0.0), 25, -12, 0.050, 1.0, 1.0, false);
+    fn mouse_camera_stick_gates_noise_carries_flicks_and_decays() {
+        // 1-2 counts of sensor noise must stay exact zero so car follow-camera works.
+        let (_, _, noise) =
+            mouse_camera_step((0.0, 0.0), (0.0, 0.0), 1, 0, 0.040, 1.0, 1.0, false, false, 0.18, 0.78, 2);
+        assert_eq!(noise, (0.0, 0.0));
+        let (_, _, drive_noise) =
+            mouse_camera_step((0.0, 0.0), (0.0, 0.0), 2, -2, 0.040, 1.0, 1.0, false, true, 0.18, 0.78, 2);
+        assert_eq!(drive_noise, (0.0, 0.0));
+
+        // Deliberate motion lifts cleanly past deadzone at both 60 FPS and 25 FPS.
+        let (acc60, st60, (rx60, ry60)) =
+            mouse_camera_step((0.0, 0.0), (0.0, 0.0), 14, -10, 0.016, 1.0, 1.0, false, false, 0.18, 0.78, 2);
+        let (_, st25, (rx25, ry25)) =
+            mouse_camera_step((0.0, 0.0), (0.0, 0.0), 35, -25, 0.040, 1.0, 1.0, false, false, 0.18, 0.78, 2);
         assert!(rx60 > 0.18 && rx60 <= 1.0);
         assert!(ry60 > 0.18 && ry60 <= 1.0);
-        assert!(rx20 > 0.18 && rx20 <= 1.0);
-        assert!(ry20 > 0.18 && ry20 <= 1.0);
-        let mut cur = st60;
+        assert!(rx25 > 0.18 && rx25 <= 1.0);
+        assert!(ry25 > 0.18 && ry25 <= 1.0);
+
+        // Fast flick carries leftover counts into the next frame instead of discarding them.
+        let (carry, _, (flick_x, _)) =
+            mouse_camera_step((0.0, 0.0), (0.0, 0.0), 300, 0, 0.040, 1.0, 1.0, false, false, 0.18, 0.78, 2);
+        assert!(flick_x > 0.9 && carry.0 > 100.0);
+
+        // Stopping decays cleanly to exact (0.0, 0.0).
+        let (mut a, mut st) = (acc60, st60);
         let mut out = (rx60, ry60);
-        for _ in 0..8 {
-            let (n, o) = mouse_camera_stick_dt(cur, 0, 0, 0.016, 1.0, 1.0, false);
-            cur = n;
+        for _ in 0..6 {
+            let (na, ns, o) =
+                mouse_camera_step(a, st, 0, 0, 0.016, 1.0, 1.0, false, false, 0.18, 0.78, 2);
+            a = na;
+            st = ns;
             out = o;
         }
         assert_eq!(out, (0.0, 0.0));
-        let (_, stop20) = mouse_camera_stick_dt(st20, 0, 0, 0.050, 1.0, 1.0, false);
-        assert_eq!(stop20, (0.0, 0.0));
+        let (_, _, stop25) =
+            mouse_camera_step((0.0, 0.0), st25, 0, 0, 0.040, 1.0, 1.0, false, false, 0.18, 0.78, 2);
+        assert_eq!(stop25, (0.0, 0.0));
+    }
+
+    #[test]
+    fn button_tap_and_mouse_motion_between_frames_preserves_edge() {
+        let (hub, host) = fake_with(true);
+        // Frame 1: title reads idle pad (buttons = 0).
+        let r1 = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r1).buttons, 0);
+
+        // Between frames: user taps F (Y) and releases it while right stick moves.
+        host.lock().unwrap().keys = vec![key(b'F')];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().pads[0] = Some(PadState {
+            right_x: 0.4,
+            ..Default::default()
+        });
+        hub.poll();
+
+        // Frame 2: title reads current pad -> must see Y latched AND previous_reading == r1 (Y up).
+        let r2 = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r2).buttons & Y, Y);
+        let prev = walk(hub, 0x30, r2).unwrap();
+        assert_eq!(prev, r1);
+        assert_eq!(pad(prev).buttons & Y, 0);
+        for r in [r1, prev, r2] {
+            release(r);
+        }
     }
 
     #[test]
@@ -2635,14 +2955,14 @@ mod tests {
         assert_eq!(p1.right_trigger, 1.0);
         assert_eq!(p1.left_trigger, 0.0);
         assert_eq!(p1.left_y, 0.0);
-        assert!(p1.left_x >= 0.35 && p1.left_x < 1.0);
+        assert!(p1.left_x >= 0.45 && p1.left_x <= 1.0);
         assert_eq!(p1.buttons, RIGHT_SHOULDER | LEFT_STICK);
-        let (p2, _) = fallback_for_mode(&keys, true, s1, 0.150);
+        let (p2, _) = fallback_for_mode(&keys, true, s1, 0.050);
         assert_eq!(p2.left_x, 1.0);
         // Arrow Left counter-steers immediately past center.
         let left_arrow = vec![key(0x25), key(b'S')];
         let (p3, _) = fallback_for_mode(&left_arrow, true, p2.left_x, 0.016);
-        assert!(p3.left_x <= -0.35);
+        assert!(p3.left_x <= -0.45);
         assert_eq!(p3.left_trigger, 1.0);
         // Releasing steering snaps back to center.
         let (p4, _) = fallback_for_mode(&[], true, p3.left_x, 0.016);

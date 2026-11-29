@@ -125,31 +125,73 @@ pub(crate) fn gate() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
 }
 
-/// Raw DXGI VRAM check cached for 100 ms: true while allocating one more `BLOCK`
+/// Maximum DXGI VRAM percentage before `VICTORY_POOL_GATE` defers new speculative
+/// texture allocations: tracks `texture_room_pct + 14%` (clamped 84..96%, default 92%).
+pub(crate) fn gate_pct() -> u64 {
+    crate::livecfg::get_u64(crate::livecfg::Key::TextureRoomPct)
+        .map_or(92, |p| p.saturating_add(14).clamp(84, 96))
+}
+
+static RAW_VRAM_PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Records bytes newly committed to DXGI VRAM between 100 ms budget refreshes so
+/// a streaming burst cannot overshoot `gate_pct()` before the next DXGI query.
+pub(crate) fn note_vram_alloc(bytes: u64) {
+    RAW_VRAM_PENDING.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Raw DXGI VRAM check cached for 100 ms: true while allocating `extra_bytes`
 /// stays at or under `max_pct`% of the card's local VRAM budget.
-fn raw_vram_fits_block(max_pct: u64) -> bool {
+pub(crate) fn raw_vram_fits(max_pct: u64, extra_bytes: u64) -> bool {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    static LAST_PCT: AtomicU64 = AtomicU64::new(0);
+    static BUDGET: AtomicU64 = AtomicU64::new(0);
+    static USED: AtomicU64 = AtomicU64::new(0);
     let tenth = now() / 100 + 1;
-    let cached = LAST.load(Ordering::Relaxed);
-    if cached >> 1 == tenth && LAST_PCT.load(Ordering::Relaxed) == max_pct {
-        return cached & 1 != 0;
-    }
-    let ok = match crate::host::host().and_then(|h| h.video_memory()) {
-        Some([budget, used, ..]) if budget > 0 => {
-            u128::from(used.saturating_add(BLOCK)) * 100 <= u128::from(budget) * u128::from(max_pct)
+    if LAST.load(Ordering::Relaxed) != tenth {
+        if let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) {
+            BUDGET.store(budget, Ordering::Relaxed);
+            USED.store(used, Ordering::Relaxed);
+        } else {
+            BUDGET.store(0, Ordering::Relaxed);
+            USED.store(0, Ordering::Relaxed);
         }
-        _ => true,
-    };
-    LAST_PCT.store(max_pct, Ordering::Relaxed);
-    LAST.store((tenth << 1) | u64::from(ok), Ordering::Relaxed);
-    ok
+        RAW_VRAM_PENDING.store(0, Ordering::Relaxed);
+        LAST.store(tenth, Ordering::Relaxed);
+    }
+    let budget = BUDGET.load(Ordering::Relaxed);
+    if budget == 0 {
+        return true;
+    }
+    let used = USED
+        .load(Ordering::Relaxed)
+        .saturating_add(RAW_VRAM_PENDING.load(Ordering::Relaxed));
+    u128::from(used.saturating_add(extra_bytes)) * 100 <= u128::from(budget) * u128::from(max_pct)
+}
+
+fn raw_vram_fits_block(max_pct: u64) -> bool {
+    raw_vram_fits(max_pct, BLOCK)
 }
 
 thread_local! {
-    /// Set by `pool::texture` when `VICTORY_POOL_GATE` intentionally deferred a
-    /// speculative texture so `resource.rs` does not fall back to `CreateCommittedResource`.
+    /// True while `draw::State::heap_textures` is creating a speculative bindless
+    /// texture (distinct from `texture::PICKING`, which also affects staging).
+    pub(crate) static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when `VICTORY_POOL_GATE` intentionally deferred a speculative texture
+    /// so `resource.rs` neither falls back to `CreateCommittedResource` nor marks
+    /// the title texture permanently `refused`.
     static GATE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_gate_deferred() {
+    GATE_DEFERRED.set(true);
+}
+
+pub(crate) fn clear_gate_deferred() {
+    GATE_DEFERRED.set(false);
+}
+
+pub(crate) fn is_gate_deferred() -> bool {
+    GATE_DEFERRED.get()
 }
 
 pub(crate) fn take_gate_deferred() -> bool {
@@ -833,12 +875,12 @@ pub(crate) unsafe fn texture(
         return None;
     }
     GATE_DEFERRED.set(false);
-    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-    let gate_pct = crate::livecfg::get_u64(crate::livecfg::Key::TextureRoomPct)
-        .map_or(92, |p| p.saturating_add(10).clamp(80, 96));
+    let speculative =
+        SPECULATIVE.get() || (crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get());
+    let max_pct = gate_pct();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        if gate() && speculative && !raw_vram_fits_block(gate_pct) {
+    let Some((piece, heap, again)) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        if gate() && speculative && !raw_vram_fits_block(max_pct) {
             GATE_DEFERRED.set(true);
             return None;
         }
@@ -861,8 +903,16 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        if heap.is_some() {
+            note_vram_alloc(BLOCK);
+        }
         heap
-    })?;
+    }) else {
+        if gate() && speculative && !raw_vram_fits(max_pct, info.SizeInBytes) {
+            GATE_DEFERRED.set(true);
+        }
+        return None;
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
