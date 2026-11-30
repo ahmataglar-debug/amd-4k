@@ -9152,7 +9152,17 @@ impl HostList {
         // Always the shared kind, whatever the stage is by the time the
         // list is submitted: the step names it as card-writable.
         let (buffer, data) = self.upload_as(host, size, true)?;
-        self.deferred().card_fill = Some((buffer.clone(), data as usize, len, size));
+        // The new piece is carved from next only if it has more room left
+        // than the one in use: a root constant buffer is mostly read as 64
+        // KiB (`draw.rs` `root_view`), which fills a piece of its own, and
+        // put in its place the piece the small fills went on in was left
+        // nearly empty, a 64 KiB piece from the pool for every fill.
+        let mut deferred = self.deferred();
+        let room = deferred.card_fill.as_ref().map_or(0, |c| c.3 - c.2);
+        if size - len > room {
+            deferred.card_fill = Some((buffer.clone(), data as usize, len, size));
+        }
+        drop(deferred);
         Some((buffer, 0, data))
     }
 

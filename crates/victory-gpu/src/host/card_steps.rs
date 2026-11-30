@@ -109,6 +109,60 @@ fn placed_order() -> bool {
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
+/// Why [`lay_out`] refuses: the bytes read do not fit in [`BETWEEN`].
+const TOO_MUCH: &str = "too much at once";
+
+/// Why [`Host::card_steps`] refuses when a copy done on the card is read.
+const COPIED_READ: &str = "a copy done on the card is read through another host copy";
+
+/// Why [`Host::card_steps`] leaves a submission that is in the way of
+/// flights to the wait when [`plan`] took nothing (a copy at its place in a
+/// list, [`place`], that waits: its steps are not asked for).
+const NOTHING_TAKEN: &str = "nothing that is in the way could be taken";
+
+/// Every reason [`Host::card_steps`] leaves a submission to the wait (word
+/// for word as [`plan`], [`holder`], [`lay_out`] and [`Host::take_steps`]
+/// give it), and a short name for [`log`]: counted always, without the
+/// `diagnostics` feature, so that a release log names the check
+/// (`card_steps::tests::every_refusal_is_counted_by_name` holds the list to
+/// the code).
+const WHY_NOT: [(&str, &str); 21] = [
+    ("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)", "a copy below stage 2"),
+    ("a fill of memory the card cannot be given the bytes of", "a fill into memory the card cannot write"),
+    ("a step of ours runs", "a step of ours"),
+    ("a texture reads it", "a texture reads it"),
+    ("a copy onto itself", "a copy onto itself"),
+    ("too many steps depend on it", "too many steps"),
+    (BEHIND_PLACED, "behind a copy at its place"),
+    ("a texture or expanded vertices read what it writes", "a texture reads what a copy writes"),
+    (
+        "a fill of memory the card cannot be given the bytes of reads what it writes",
+        "a fill the card cannot write reads what a copy writes",
+    ),
+    ("nothing to read", "nothing to read"),
+    ("a read-back or a value behind a flight is written there", "a read-back or value behind a flight"),
+    ("flights write it through two host copies", "two host copies written"),
+    ("no host copy of it", "no host copy"),
+    ("no host copy holds all of it", "no host copy holds all"),
+    (TOO_MUCH, "too much at once"),
+    ("not all of what it reads is mapped", "a read not mapped"),
+    ("another host copy of what it writes is read", "another host copy read"),
+    ("not all of what it writes is mapped", "a write not mapped"),
+    ("no host list or buffer for it", "no list or buffer of ours"),
+    (COPIED_READ, "a copy done on the card read"),
+    (NOTHING_TAKEN, "nothing taken (a copy at its place)"),
+];
+
+/// Since the last frame-rate line: submissions refused, by [`WHY_NOT`] (the
+/// last: a reason not in it).
+static REFUSED_BY: [std::sync::atomic::AtomicU64; WHY_NOT.len() + 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; WHY_NOT.len() + 1];
+
+/// The place of `why` in [`WHY_NOT`] (its length if it is not there).
+fn why_not(why: &str) -> usize {
+    WHY_NOT.iter().position(|&(w, _)| w == why).unwrap_or(WHY_NOT.len())
+}
+
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
@@ -550,6 +604,102 @@ enum To {
     Buffer(ID3D12Resource, u64),
 }
 
+/// What a step done on the card reads, for [`lay_out`]: the host copy (by
+/// address), the step's level, the title bytes `[from, to)`, and whether
+/// its place in the buffer between must begin on 256 bytes (a descriptor
+/// slot made a constant buffer view of it: [`To::Slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardRead {
+    copy: usize,
+    level: u32,
+    from: usize,
+    to: usize,
+    aligned: bool,
+}
+
+/// A run of bytes copied into the buffer between: one of the reads it holds
+/// (by place in [`lay_out`]'s reads: the host copy is that one's), its
+/// level, the title bytes `[from, to)`, and its place `at` there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Laid {
+    read: usize,
+    level: u32,
+    from: usize,
+    to: usize,
+    at: u64,
+}
+
+/// `len` bytes of the buffer between from `*end` on, if they fit; the next
+/// run begins on 256 bytes.
+fn take_room(end: &mut u64, len: usize) -> Result<u64, &'static str> {
+    if *end + len as u64 > BETWEEN {
+        return Err(TOO_MUCH);
+    }
+    let at = *end;
+    *end = (at + len as u64).next_multiple_of(256);
+    Ok(at)
+}
+
+/// Where in the buffer between ([`BETWEEN`] bytes) each of `reads` finds its
+/// bytes, and the runs copied there to put them so.
+///
+/// Reads of one host copy on one level that overlap or touch are one run,
+/// each at its offset in it: within a level every read is done before any
+/// write ([`record`]) and no step of it writes what another reads ([`plan`]),
+/// so a run holds just the bytes its reads read, as they are. A root
+/// constant buffer is read as 64 KiB (`draw.rs` `root_view`, its size is not
+/// known) at places of the title's ring a few hundred bytes apart: each was
+/// a place of its own, and some 64 of them in a submission filled the
+/// buffer between ([`TOO_MUCH`]), which left the submission to wait for its
+/// flights. A read that is `aligned` (a descriptor slot's view, which must
+/// begin on 256 bytes) keeps a run of its own, shared only with one of the
+/// same bytes, as before. Every run begins on 256 bytes.
+fn lay_out(reads: &[CardRead]) -> Result<(Vec<u64>, Vec<Laid>), &'static str> {
+    let mut places = vec![0u64; reads.len()];
+    let mut laid: Vec<Laid> = Vec::new();
+    let mut end = 0u64;
+    // Those that need no alignment, by host copy, level and place: the runs
+    // are the stretches of them that overlap or touch.
+    let mut order: Vec<usize> = (0..reads.len()).filter(|&i| !reads[i].aligned).collect();
+    order.sort_unstable_by_key(|&i| (reads[i].copy, reads[i].level, reads[i].from));
+    // The run being gathered: where it begins in `order`, and its bytes.
+    let mut run: Option<(usize, usize, usize)> = None;
+    for k in 0..=order.len() {
+        let next = order.get(k).map(|&i| reads[i]);
+        if let (Some((first, from, to)), Some(n)) = (run, next) {
+            let head = reads[order[first]];
+            if n.copy == head.copy && n.level == head.level && n.from <= to {
+                run = Some((first, from, to.max(n.to)));
+                continue;
+            }
+        }
+        if let Some((first, from, to)) = run {
+            let at = take_room(&mut end, to - from)?;
+            let head = order[first];
+            laid.push(Laid { read: head, level: reads[head].level, from, to, at });
+            for &i in &order[first..k] {
+                places[i] = at + (reads[i].from - from) as u64;
+            }
+        }
+        run = next.map(|n| (k, n.from, n.to));
+    }
+    // The aligned ones: a run each, but one for the same bytes.
+    let mut seen: HashMap<(usize, u32, usize, usize), u64> = HashMap::default();
+    for (i, r) in reads.iter().enumerate().filter(|(_, r)| r.aligned) {
+        let key = (r.copy, r.level, r.from, r.to);
+        places[i] = match seen.get(&key) {
+            Some(&at) => at,
+            None => {
+                let at = take_room(&mut end, r.to - r.from)?;
+                laid.push(Laid { read: i, level: r.level, from: r.from, to: r.to, at });
+                seen.insert(key, at);
+                at
+            }
+        };
+    }
+    Ok((places, laid))
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -688,21 +838,19 @@ impl Host {
         blocked_by(&written, runs, false)?;
         let read = copied_read(&copies, runs);
         looked.end();
-        let taken = if read {
-            Err("a copy done on the card is read through another host copy")
-        } else {
-            self.take_steps(&written, runs)
+        let taken = if read { Err(COPIED_READ) } else { self.take_steps(&written, runs) };
+        let why = match taken {
+            Ok(Some(taken)) => return Some(taken),
+            // In the way of flights (`blocked_by` above), yet nothing asked
+            // for could be taken: the wait comes next all the same.
+            Ok(None) => NOTHING_TAKEN,
+            Err(why) => why,
         };
-        match taken {
-            Ok(taken) => taken,
-            Err(why) => {
-                DONE[3].fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                refused(why);
-                let _ = why;
-                None
-            }
-        }
+        DONE[3].fetch_add(1, Ordering::Relaxed);
+        REFUSED_BY[why_not(why)].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        refused(why);
+        None
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
@@ -723,14 +871,10 @@ impl Host {
             all
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-        // The places read (host copy, address, bytes, level): where in the
-        // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
-        let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -747,22 +891,6 @@ impl Host {
                     let from = holder(&writers, src, src + len)?;
                     held.insert((src, len), from.clone());
                     from
-                }
-            };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
-                None => {
-                    if end + len as u64 > BETWEEN {
-                        return Err("too much at once");
-                    }
-                    if !mapped(src, src + len, &mut room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let at = end;
-                    end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
-                    at
                 }
             };
             let to = match does[i] {
@@ -794,10 +922,32 @@ impl Host {
             ops.push(Op {
                 from: (from, src),
                 len,
-                at,
+                // (Its place in the buffer between: [`lay_out`], below.)
+                at: 0,
                 level,
                 to,
             });
+        }
+        // Where the bytes each reads go in the buffer between, each byte of
+        // a host copy read once a level.
+        let reads: Vec<CardRead> = ops
+            .iter()
+            .map(|op| CardRead {
+                copy: Arc::as_ptr(&op.from.0) as usize,
+                level: op.level,
+                from: op.from.1,
+                to: op.from.1 + op.len,
+                aligned: matches!(op.to, To::Slot(..)),
+            })
+            .collect();
+        let (places, laid) = lay_out(&reads)?;
+        for run in &laid {
+            if !mapped(run.from, run.to, &mut room) {
+                return Err("not all of what it reads is mapped");
+            }
+        }
+        for (op, at) in ops.iter_mut().zip(places) {
+            op.at = at;
         }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
@@ -829,18 +979,24 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
+        {
+            let end = laid.iter().map(|run| run.at + (run.to - run.from) as u64).max().unwrap_or(0);
+            own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
+        }
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
-            let mut reads = Vec::new();
+            // (Each run once: [`lay_out`].)
+            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = laid
+                .iter()
+                .filter(|run| run.level == level)
+                .map(|run| {
+                    let shadow = &ops[run.read].from.0;
+                    (&shadow.buffer, shadow.offset(run.from as u64), run.at, (run.to - run.from) as u64)
+                })
+                .collect();
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
-                }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                     To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
@@ -923,14 +1079,24 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let why: Vec<String> = REFUSED_BY
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let n = n.swap(0, Ordering::Relaxed);
+            (n > 0).then(|| format!("{} {:.2}", WHY_NOT.get(i).map_or("another reason", |w| w.1), n as f64 / frames))
+        })
+        .collect();
+    let why = if why.is_empty() { String::new() } else { format!(" (by the check that refused: {})", why.join(", ")) };
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited{}",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        why,
     );
     #[cfg(feature = "diagnostics")]
     {
@@ -1168,6 +1334,121 @@ mod tests {
         assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, true, &mut None).is_err());
     }
 
+    fn read(copy: usize, level: u32, from: usize, len: usize, aligned: bool) -> CardRead {
+        CardRead { copy, level, from, to: from + len, aligned }
+    }
+
+    /// Whatever the reads: each finds its own bytes at its place, every run
+    /// of a level holds bytes some read of it reads, runs lie apart in the
+    /// buffer between and begin on 256 bytes, and aligned reads begin there
+    /// too.
+    fn laid_out_well(reads: &[CardRead]) -> (Vec<u64>, Vec<Laid>) {
+        let (places, laid) = lay_out(reads).unwrap();
+        assert_eq!(places.len(), reads.len());
+        for (i, r) in reads.iter().enumerate() {
+            let run = laid
+                .iter()
+                .find(|run| {
+                    let head = reads[run.read];
+                    (head.copy, run.level) == (r.copy, r.level) && run.from <= r.from && r.to <= run.to && run.at + (r.from - run.from) as u64 == places[i]
+                })
+                .unwrap_or_else(|| panic!("read {i} {r:?} in no run: {laid:?}"));
+            assert!(!r.aligned || places[i].is_multiple_of(256) && run.from == r.from, "{r:?} {run:?}");
+        }
+        for (k, run) in laid.iter().enumerate() {
+            assert!(run.at.is_multiple_of(256) && run.at + (run.to - run.from) as u64 <= BETWEEN);
+            // No byte of a run that no read of it reads.
+            let of: Vec<&CardRead> =
+                reads.iter().filter(|r| (r.copy, r.level) == (reads[run.read].copy, run.level) && run.from <= r.from && r.to <= run.to).collect();
+            assert!((run.from..run.to).all(|b| of.iter().any(|r| r.from <= b && b < r.to)), "{run:?}");
+            for other in &laid[k + 1..] {
+                let (a, b) = ((run.at, run.at + (run.to - run.from) as u64), (other.at, other.at + (other.to - other.from) as u64));
+                assert!(a.1 <= b.0 || b.1 <= a.0, "{run:?} {other:?}");
+            }
+        }
+        (places, laid)
+    }
+
+    /// Reads of one host copy on one level that overlap or touch are one
+    /// run; another host copy, another level, a gap or an aligned read is
+    /// another.
+    #[test]
+    fn overlapping_reads_are_read_once() {
+        let (places, laid) = laid_out_well(&[
+            read(1, 0, 1000, 64, false),
+            read(1, 0, 1032, 64, false),
+            read(1, 0, 1096, 10, false),
+            read(1, 0, 1200, 8, false),
+            read(2, 0, 1000, 64, false),
+            read(1, 1, 1000, 64, false),
+        ]);
+        assert_eq!(laid.len(), 4);
+        assert_eq!(places[1] - places[0], 32);
+        assert_eq!(places[2] - places[0], 96);
+        assert_ne!(places[3], places[0] + 200);
+        // The same bytes for a descriptor slot: a run of its own, on 256.
+        let (places, laid) = laid_out_well(&[read(1, 0, 1016, 64, false), read(1, 0, 1000, 64, false), read(1, 0, 1016, 64, true), read(1, 0, 1016, 64, true)]);
+        assert_eq!((laid.len(), places[0] - places[1]), (2, 16));
+        assert_eq!(places[2], places[3]);
+        assert_eq!(lay_out(&[]), Ok((vec![], vec![])));
+    }
+
+    /// Root constant buffers are read as 64 KiB at places of the ring a few
+    /// hundred bytes apart: a hundred of them took 6.4 MiB of the buffer
+    /// between, and now take one run; of places apart they still refuse.
+    #[test]
+    fn root_constant_buffers_of_the_ring_fit() {
+        let ring: Vec<CardRead> = (0..100).map(|i| read(7, 0, 0x10_0000 + i * 256, 64 << 10, false)).collect();
+        let (_, laid) = laid_out_well(&ring);
+        assert_eq!(laid.len(), 1);
+        assert_eq!(laid[0].to - laid[0].from, (64 << 10) + 99 * 256);
+        let apart: Vec<CardRead> = (0..100).map(|i| read(7, 0, i * (1 << 20), 64 << 10, false)).collect();
+        assert_eq!(lay_out(&apart), Err(TOO_MUCH));
+        let slots: Vec<CardRead> = (0..100).map(|i| read(7, 0, 0x10_0000 + i * 256, 64 << 10, true)).collect();
+        assert_eq!(lay_out(&slots), Err(TOO_MUCH));
+    }
+
+    #[test]
+    fn reads_of_any_kind_are_laid_out_well() {
+        let mut seed = 777u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for _ in 0..2000 {
+            let reads: Vec<CardRead> = (0..1 + random(12))
+                .map(|_| read(random(3) as usize, random(3), random(400) as usize, 1 + random(90) as usize, random(4) == 0))
+                .collect();
+            laid_out_well(&reads);
+        }
+    }
+
+    /// Every reason this file refuses with is one [`log`] names, and the
+    /// names are apart.
+    #[test]
+    fn every_refusal_is_counted_by_name() {
+        let code = include_str!("card_steps.rs");
+        let code = code.split("mod tests {").next().unwrap();
+        let mut found = 0;
+        for opener in ["Err(\"", "ok_or(\""] {
+            for (at, _) in code.match_indices(opener) {
+                let rest = &code[at + opener.len()..];
+                let why = &rest[..rest.find('"').unwrap()];
+                assert!(why_not(why) < WHY_NOT.len(), "{why:?} has no counter in WHY_NOT");
+                found += 1;
+            }
+        }
+        assert!(found >= 15, "only {found} reasons found");
+        for (i, (why, name)) in WHY_NOT.iter().enumerate() {
+            assert_eq!(why_not(why), i);
+            assert!(WHY_NOT[i + 1..].iter().all(|(w, n)| w != why && n != name), "{why:?}");
+        }
+        assert_eq!(why_not("no such check"), WHY_NOT.len());
+        for why in [BEHIND_PLACED, TOO_MUCH, COPIED_READ, NOTHING_TAKEN] {
+            assert!(why_not(why) < WHY_NOT.len());
+        }
+    }
+
     #[test]
     fn a_refresh_of_another_host_copy_is_seen() {
         let does = [Does::Refresh { shadow: 7, from: 100, to: 200 }];
@@ -1260,6 +1541,9 @@ mod tests {
         // What is left of the piece is too small: another one.
         assert_eq!(c_at, 0);
         assert_ne!(c.as_raw(), a.as_raw());
+        // That one is full: the next small fill goes on in the first piece.
+        let (d, d_at, _) = list.card_fill_at(host, 16).unwrap();
+        assert_eq!((d.as_raw(), d_at), (a.as_raw(), 768));
         assert!(list.deferred().uploads.iter().all(|e| e.shared));
         let (src, src_data) = host.shared_buffer(1 << 16).unwrap();
         // SAFETY: a mapping of 64 KiB.

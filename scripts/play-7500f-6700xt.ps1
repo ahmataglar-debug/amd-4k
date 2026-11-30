@@ -164,7 +164,9 @@ $envMap = [ordered]@{
     VICTORY_EXACT_RAW_TWINS            = '1'
     VICTORY_EXACT_SYNC                 = '1'
     VICTORY_SHADOW_POOL                = '1'
-    # 32 GB RAM icin 768MB shadow havuzu (4MB'a kadar buffer + 384MB pressured limiti -> MakeResident takilmalarini keser)
+    # 768 MB shared shadow pool (system RAM, buffers up to 4 MB). Kept at 768 MB under commit-only
+    # host pressure while >= 4 GiB RAM is free (2f53b76 run: stuck pressure halved it to 384 MB ->
+    # 28k trims / 25k 64K re-creations); 384 MB when RAM is short, 256 MB at critical commit.
     VICTORY_SHADOW_POOL_MB             = '768'
     VICTORY_DEFER_RESIDENT             = '1'
     VICTORY_LANE_CORE                  = '1'

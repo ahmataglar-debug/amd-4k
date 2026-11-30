@@ -91,7 +91,7 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
   1. **`title memory read (by a fill of upload memory)` settles:** `0.1–0.5` settles/frame costing **`1.2–13.0 ms/frame`** of submitting-thread GPU waits (`01:19:33` `13.0 ms`, `01:19:38` `12.6 ms`, `01:21:06` `9.1 ms`), matching `0.07–0.48 submissions refused and waited` in the `VICTORY_CARD_STEPS=2` line while `~75–151` table-CBV fills/frame *were* done on the card.
   2. **`VICTORY_THIN` `170–259 ms` CPU/frame** (`40–52 ms` wall-clock on 5 threads; `143–172 ms` on 4 threads in `04:03`) and **`descriptor records` `12–17.9 ms/frame`**.
 
-### Card-Side Root-CBV Fills + `tex_epoch` + `TemplateTable` + 4 THIN Threads (Current Push)
+### Card-Side Root-CBV Fills + `tex_epoch` + `TemplateTable` + 4 THIN Threads (`2f53b76`)
 - **Task 1 — root cause of the `a fill of upload memory` settles** (`crates/victory-gpu/src/host.rs`, `host/card_steps.rs`):
   - `HostList::fill_scratch` (root constant buffers not 256-byte aligned on the host, `draw.rs::root_view`) deferred its fill with `Step::Fill(.., None)` into plain `D3D12_HEAP_TYPE_UPLOAD` scratch. The card cannot write upload memory, so `card_steps::plan` **always** refused such a fill (`"a fill of memory the card cannot be given the bytes of"`) whenever its source (the title's constant ring, inside the 174 MB heap the skinning passes declare written whole) touched flights' declared writes → `late_blocked` → `WHY_READ` → `relay_wait`/`settle`. Table-slot CBVs (`defer_constants`, `FillTo::Slot`) were already taken, which is why only some submissions waited.
   - **Fix:** with `VICTORY_CARD_STEPS=2`, `fill_scratch` carves its fill from **card-writable shared upload memory** (`HostList::card_fill_at`: 64 KiB pieces from `UPLOAD_POOL` via `upload_as(.., shared=true)`, 256-byte aligned, held in `Deferred::card_fill` + `uploads`) and records `Step::Fill(.., Some(FillTo::Buffer(buffer, offset)))`. `FillTo::Buffer`/`To::Buffer` now carry the destination offset; `card_steps::record` copies to `(buffer, offset)`. The card copies the bytes from the host copy in flight order exactly like table-CBV fills, so the CBV reads the same value the CPU would after the wait (no stale CBV reads). Stage `0/1`: unchanged CPU path.
@@ -106,32 +106,56 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
   - **Test:** `draw::record_hash_tests::a_template_is_keyed_by_all_but_its_constant_buffers`.
 - **Task 3 — `VICTORY_THIN_THREADS='5' → '4'`** (`scripts/play-7500f-6700xt.ps1`, label `THIN=1/4t` in `Play-7500F-6700XT.cmd`): on the 6C/12T 7500F a fifth recording thread contends via SMT with `behind`, the relay, `victory-heap` and title threads (`143–172 ms` THIN CPU at 4 vs `170–259 ms` at 5).
 - **What to look for in the next log:** `title memory read … a fill of upload memory` → `0.0`; `submissions refused and waited` → ~`0.0`; the new template line > 0; `descriptor records` and THIN CPU/frame down. If a CBV ever looks stale, A/B with `VICTORY_CARD_STEPS=1` (root-CBV fills back on the CPU) and `VICTORY_DESC_TEMPLATE=0` (templates off).
+- **Measured (`2f53b76`, `11:45` local / `08:41–08:45Z` `victory_live_6700xt.log`, 3.5 min, `THIN=1/4t`):** zero crashes and no gameplay ERROR (the WARNs are startup/loading `device`/`port_descriptors`/`descriptor::host` lines, plus one `residency` pressure line, see Target 2 below). `TemplateTable` `3,200–5,237` hits/frame; `TexLock`, `alloc_trims 0/0` and `512 lists in the air 0.0` stay solved; GPU `82–91%` busy at peak outdoors (`22.4–24.5 FPS`, `6,654–10,446` draws). Four stutter sources remained, `7.5–18 FPS` (`55–133 ms/frame`) at the worst:
+  1. `0.2–0.42` card-step refusals/frame → `title memory read … a fill of upload memory 0.4` → **`4.4–10.2 ms`** waits for the card. The release build did not say which check refused (`refused(why)` was diagnostics-only).
+  2. Shared shadow pool: `hit=1,870,211 miss=35,114 (64K=24,876) trim=28,046`, pool only `33–360 MB` of `VICTORY_SHADOW_POOL_MB=768`; `upload_pool=0 MB`.
+  3. `descriptor records` **`15–22 ms/frame`** (`making 9.3–13.75 ms`: ~`16,000` slots made/frame, `9,674` object views + ~`6,400` nulls; ~`14,300` no-view records skipped as already null); port 7's submit lane waited **`1.4–10.7 ms`** for the round.
+  4. `VICTORY_THIN` **`231–278 ms` CPU/frame** (`46–61k` list calls, ~`4.6 µs` each) and **`89–117 ms`/frame with nothing queued while the title had not submitted** (`131.7 ms` idle @ `08:45:01`).
+
+### Stutter Round 3 — Refusal Reasons, Coalesced Card Reads, Commit-Only Pressure (Current Push, on `2f53b76`)
+- **Target 1 — card-step refusals** (`crates/victory-gpu/src/host/card_steps.rs`, `host.rs`):
+  - **Always-on refusal counters:** `WHY_NOT` (every reason string of `plan`, `holder`, `lay_out`, `take_steps`, `card_steps`, each with a short name) + `REFUSED_BY` (fixed `AtomicU64`s, no lock, no allocation on the submit path). The `steps done on the card … submissions refused and waited` line now ends with `(by the check that refused: <name> <per frame>, …)` whenever any refused. Test `every_refusal_is_counted_by_name` scans the file's own `Err("…")`/`ok_or("…")` literals so a new check cannot go uncounted.
+  - **A wait that was never counted:** when `blocked_by` said the submission was in the way but `plan` took nothing (a copy at its place in a list, `Step::Placed`, waits; its steps are not "asked"), `card_steps` returned `None` without counting, and the submission waited anyway. Now counted as `nothing taken (a copy at its place)` (so `submissions refused` may read a little higher than before — it is now complete).
+  - **Coalesced reads into the 4 MiB buffer between (`lay_out`):** root constant buffers are read as **64 KiB** each (`draw.rs::root_view`: a root view has no size) at ring places a few hundred bytes apart, and every distinct `(host copy, src, len, level)` was its own 64 KiB place: ~64 root fills in one submission filled `BETWEEN` and refused it (`too much at once`). Reads of one host copy on one level that overlap or touch are now **one run** (each read at its offset inside it): 100 ring fills take `64 KiB + 99×256 B` instead of `6.4 MiB`, and the card copies those bytes once. Correctness: within a level every read precedes every write (`record`) and no step of a level writes what another reads (`plan`), and runs only merge overlapping/touching ranges, so a run holds exactly the bytes its reads read. Descriptor-slot fills (`To::Slot`, CBV views need 256-byte alignment) keep a 256-aligned run of their own as before; `To::Buffer`/`To::Copy` destinations are filled by `CopyBufferRegion`, which needs no alignment. Tests: `overlapping_reads_are_read_once`, `root_constant_buffers_of_the_ring_fit`, `reads_of_any_kind_are_laid_out_well` (randomized invariants).
+  - **`HostList::card_fill_at` piece reuse:** a 64 KiB root fill took a fresh 64 KiB piece and *replaced* the half-used one, so small/large/small fills each took another piece from `UPLOAD_POOL`. The new piece now replaces the current one only if it has more room left. Test: `fills_into_card_writable_scratch_land_at_their_offset` (extended).
+- **Target 2 — shadow pool `64K` miss storm** (`crates/victory-gpu/src/residency.rs`, `shadow.rs`):
+  - **Root cause (log line `08:42:37`):** `host memory pressure` entered on **available commit `4005 MiB`** with **`9786 MiB` physical RAM free**, and never cleared (exit needs `≥ 6 GiB` commit while the title holds ~`24 GB` private). `shared_pool_limit()` then capped `SPARE_SHARED` at `384 MiB` instead of the configured `768 MiB` for the rest of the session: trims start exactly there (`trim=115` → `28,046`) and track the `64K` misses (each a `CreateCommittedResource`). The pool is system RAM (`D3D12_MEMORY_POOL_L0`), so VRAM plays no part; halving it gave no commit back because the same buffers were re-created moments later.
+  - **Fix:** `residency::physical_ample()` (last 1 Hz sample `≥ 4 GiB` free physical RAM, not a 16 GiB host). `shadow::configured_pool_limit()`: under `pressured()` with ample RAM (commit-only pressure) the configured `VICTORY_SHADOW_POOL_MB` stays; with little RAM free it is `384 MiB` as before; `critical_commit()` (`< 1.5 GiB` commit or an `E_OUTOFMEMORY`, sampled every 32 ms) still caps it at `256 MiB` on the next buffer given back. Bounded by the configured size, so `GPU shared` cannot grow past it. Tests: `commit_pressure_alone_keeps_the_pool_asked_for`, `ample_physical_ram_is_above_the_pressure_line`.
+  - `upload_pool=0 MB` is the list upload pool (`UPLOAD_POOL`, separate from `SPARE_SHARED`), drained as fast as it is refilled; the `card_fill_at` fix above cuts its 64 KiB demand. Its `48 MiB` pressured budget was left alone.
+- **Target 3 — descriptor `making` (evaluated, no code change):** `sync_heaps` already skips no-view records in slots that show none (`shows_none`, ~`14,300`/frame), leaves table slots to their draws (`copied_tabled`) and makes the rest on the `victory-records` pool. What remains is real work per record: `HostHeap::mirror` → `make_twinned`/`null_view` + `CopyDescriptorsSimple`, `note_buffer` (strides, spans), `queue_texture` (per-heap `textures` mutex) and `keep`/`retire`. No redundant null→null write or duplicate copy was found that can be cut without risking NULL-slot regressions or races with `VICTORY_THIN`/`TemplateTable`. Next step needs a per-kind split of `making` (objects vs nulls vs `textures`-lock wait) before changing it.
+- **Target 4 — 6C/12T starvation (evaluated, launcher unchanged):**
+  - `VICTORY_PIPELINE_LOWEST` does the opposite of "yield more": with `0` pipeline workers already run at `THREAD_PRIORITY_BELOW_NORMAL` (below every title thread); `1` (the default when unset) drops them to `LOWEST`, under the below-normal streaming/sweep/texstore threads, which would only delay `first bind` compiles (`4,338` this run, `VICTORY_PIPELINE_WAIT_MS=35`). Keep `0`.
+  - `VICTORY_THIN_THREADS`, `VICTORY_WIDE_THREADS`, `VICTORY_PIPELINE_WORKERS` were not changed: this log cannot separate "title threads starved" from "title waiting on its own pacing" (the submitting thread waited for the card only `0.0–6.7 ms`). A/B them one at a time in Mode 2 (e.g. `VICTORY_THIN_THREADS=3`, then `VICTORY_VIEW_THREADS=4`, which sizes both the `victory-records` pool, 6 by default, and the `victory-views` pool, 4) and compare `nothing of ours queued … title had not submitted` and THIN CPU/frame.
+- **What to look for in the next log:** the `(by the check that refused: …)` suffix names the remaining refusals; `too much at once` should be gone. `shadow buffer pool … trim=` should stay near its value at the first `host memory pressure` line, `64K` misses should flatten, and the pool should be allowed to grow toward `768 MB`. If `critical_commit` is ever reached, trimming to `256 MiB` there is expected.
 
 ---
 
-## 4. Current Measured Baseline (`b0df4d0`, `04:21` `THIN=1/5t` run — pre-Task 1–3 push)
+## 4. Current Measured Baseline (`2f53b76`, `08:41–08:45Z` `THIN=1/4t` run — pre-Round-3 push)
 
-| Metric | Round 1 (`6b786b6`, `03:32`) | Round 2 `THIN=0` (`03:54`) | Round 2 `THIN=1` (`04:03`) | `FreshTable` push (`b0df4d0`, `04:21`) |
-|---|---|---|---|---|
-| **3D FPS (typical / peak)** | `10.3–20.4 FPS` | `15.5–23.8 FPS` | `15.0–22.4 FPS` (`69%` GPU busy!) | **`20–29.7 FPS`** outdoors (dips `12.5–15`), **`60.8–62.4 FPS`** indoors |
-| **GPU Work (`GPUwrk`)** | `45.0–51.0 ms` | `26.2–39.7 ms` | `20.7–38.7 ms` | `29.5 ms` @ `01:19:33` (card ~`72%` busy) |
-| **Max GPU Idle Gap** | `28.6–38.8 ms` | `5.5–21.2 ms` | `5.0–19.1 ms` | `7.8 ms` @ `01:19:33` |
-| **Submit Thread (`behind`)** | `45.9–61.4 ms` | `21.3–34.6 ms` | `19.3–33.7 ms` (`prel = 1.1–1.4 ms`) | `34.7 ms` @ `01:19:33` (`prel = 1.2 ms`) |
-| **Mapping Lock (`TexLock`)** | `30.1–33.1 ms` | `0.0–8.9 ms` | `0.0–0.9 ms` | `0.74 ms` @ `01:19:33` |
-| **`VICTORY_HEAP_WORKER`** | `68.9–80.0 ms` | `27–49 ms` | `32–41 ms` | **`12.1–23.5 ms`** (1×/frame gate: solved) |
-| **Descriptor Mirroring (`desc`)** | `10.0–19.1 ms` | `6.8–19.9 ms` | `11.2–19.5 ms` | **`12–17.9 ms`** (target of `tex_epoch` + `TemplateTable`) |
-| **`VICTORY_THIN` CPU/frame** | — | — | `143–172 ms` (4 threads) | **`170–259 ms`** (5 threads: SMT contention → back to 4) |
-| **Settles (`lists in air`)** | `0.0 ms` | `0.0 ms` | `3.3 ms` | **`0.0`** (`512 lists in the air 0.0`) |
-| **Settles (`fill of upload memory`)** | — | — | — | **`0.1–0.5`/frame, `1.2–13.0 ms`** (Task 1 target) |
-| **`alloc_trims`** | — | — | — | **~−90%** (`0/0` on 57 of 60 lines) |
-| **VRAM / Free Tex Blocks** | `10.1 / 10.9 GB` | `9.9 / 10.88 GB` | `9.1 / 10.87 GB` (clean, zero deadlock) | `10.07 / 10.84 GB` (clean) |
+| Metric | Round 1 (`6b786b6`, `03:32`) | Round 2 `THIN=0` (`03:54`) | Round 2 `THIN=1` (`04:03`) | `FreshTable` push (`b0df4d0`, `04:21`) | `TemplateTable` push (`2f53b76`, `08:45Z`) |
+|---|---|---|---|---|---|
+| **3D FPS (typical / peak)** | `10.3–20.4 FPS` | `15.5–23.8 FPS` | `15.0–22.4 FPS` (`69%` GPU busy!) | **`20–29.7 FPS`** outdoors (dips `12.5–15`), **`60.8–62.4 FPS`** indoors | `22.4–24.5 FPS` at `82–91%` GPU busy; dips **`7.5–18 FPS`** |
+| **GPU Work (`GPUwrk`)** | `45.0–51.0 ms` | `26.2–39.7 ms` | `20.7–38.7 ms` | `29.5 ms` @ `01:19:33` (card ~`72%` busy) | `35.7–38.4 ms` @ `08:45:00–01` |
+| **Max GPU Idle Gap** | `28.6–38.8 ms` | `5.5–21.2 ms` | `5.0–19.1 ms` | `7.8 ms` @ `01:19:33` | `14.6–14.9 ms`; `89–117 ms`/frame nothing queued (title not submitting) |
+| **Submit Thread (`behind`)** | `45.9–61.4 ms` | `21.3–34.6 ms` | `19.3–33.7 ms` (`prel = 1.1–1.4 ms`) | `34.7 ms` @ `01:19:33` (`prel = 1.2 ms`) | `29–35 ms` |
+| **Mapping Lock (`TexLock`)** | `30.1–33.1 ms` | `0.0–8.9 ms` | `0.0–0.9 ms` | `0.74 ms` @ `01:19:33` | solved |
+| **`VICTORY_HEAP_WORKER`** | `68.9–80.0 ms` | `27–49 ms` | `32–41 ms` | **`12.1–23.5 ms`** (1×/frame gate: solved) | `15–22 ms` (with `desc`) |
+| **Descriptor Mirroring (`desc`)** | `10.0–19.1 ms` | `6.8–19.9 ms` | `11.2–19.5 ms` | **`12–17.9 ms`** (target of `tex_epoch` + `TemplateTable`) | `15–22 ms` (`making 9.3–13.75 ms`; lane waited `1.4–10.7 ms`) |
+| **`VICTORY_THIN` CPU/frame** | — | — | `143–172 ms` (4 threads) | **`170–259 ms`** (5 threads: SMT contention → back to 4) | `160–278 ms` (4 threads) |
+| **Settles (`lists in air`)** | `0.0 ms` | `0.0 ms` | `3.3 ms` | **`0.0`** (`512 lists in the air 0.0`) | `0.0` |
+| **Settles (`fill of upload memory`)** | — | — | — | **`0.1–0.5`/frame, `1.2–13.0 ms`** (Task 1 target) | `0.2–0.42`/frame, **`4.4–10.2 ms`** (Round 3 Target 1) |
+| **Shared shadow pool** | — | — | — | — | `64K` misses `24,876`, trims `28,046`, pool `33–360 MB` (Round 3 Target 2) |
+| **`alloc_trims`** | — | — | — | **~−90%** (`0/0` on 57 of 60 lines) | `0/0` |
+| **VRAM / Free Tex Blocks** | `10.1 / 10.9 GB` | `9.9 / 10.88 GB` | `9.1 / 10.87 GB` (clean, zero deadlock) | `10.07 / 10.84 GB` (clean) | `10.03 / 11.15 GB` (clean); RAM free `8.1–11.1 GB`, GPU shared `6.5–7.8 GB` |
 
 ---
 
 ## 5. Next Roadmap (After This Push Is Tested)
 
-### Priority 1 — Verify the Current Push, Then Remaining Descriptor CPU Work
-- Verify Task 1–3 in the next `victory_live_6700xt.log` (see "What to look for" above). `tex_epoch` + `TemplateTable` are implemented (Current Push); if `desc` stays > 10 ms, next candidates: use `tex_epoch` for `ListViews` per-view readiness of texture entries (`Listed::ready`), and compute `tex_only` on the `FreshTable` miss path instead of after the first re-read.
+### Priority 1 — Verify Round 3, Then Remaining Descriptor CPU Work
+- Verify Round 3 in the next `victory_live_6700xt.log` (see its "What to look for"). Fix whichever check the new refusal suffix names; if it is `a read-back or value behind a flight` or `two host copies written`, the 64 KiB over-read of root constant buffers is the next suspect (bound it by the pipeline's declared constant-buffer size).
+- `desc` still `15–22 ms`: add a per-kind timing split of `sync_heaps` `making` first; then the `tex_epoch` candidates: use `tex_epoch` for `ListViews` per-view readiness of texture entries (`Listed::ready`), and compute `tex_only` on the `FreshTable` miss path instead of after the first re-read.
+- Title-side starvation (Target 4): A/B the thread counts listed in Round 3, one at a time.
 
 ### Priority 2 — Upstream `MTrv0/VIctory-AMD-UM` Visual & Streaming Fixes
 - `d18d8ad9`: upstream `KEPT_SWEEP=120` switch (rebuilds texture slots stuck showing stale textures after lost swaps).

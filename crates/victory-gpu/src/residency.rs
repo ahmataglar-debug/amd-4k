@@ -24,6 +24,8 @@ pub(crate) fn on() -> bool {
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Free physical RAM at the last [`refresh`] (0 before the first one).
+static PHYSICAL_FREE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -171,6 +173,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    PHYSICAL_FREE.store(physical, Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure_for(was, status.ullTotalPhys, physical, commit);
     if pressure != was {
@@ -205,6 +208,24 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+/// Whether the last once-a-second sample found plenty of free physical RAM
+/// (at least 4 GiB, above the 3 GiB that enters [`pressured`] by itself), so
+/// that a [`pressured`] state is the commit charge alone; false on 16 GiB
+/// hosts and before the first sample.
+///
+/// Measured (`2f53b76`, 7500F + 32 GB): pressure entered on 4005 MiB of
+/// commit with 9786 MiB of RAM free and never cleared (the exit asks 6 GiB of
+/// commit while the title holds ~24 GB private); the shared shadow pool,
+/// halved for it, trimmed 28,046 buffers it took again at once
+/// (`crate::shadow`, `shared_pool_limit`).
+pub(crate) fn physical_ample() -> bool {
+    !small_host_ram() && physical_ample_at(PHYSICAL_FREE.load(Ordering::Relaxed))
+}
+
+fn physical_ample_at(physical: u64) -> bool {
+    physical >= 4 * GIB
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB, or < 768 MiB on
@@ -258,6 +279,19 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    /// Plenty of RAM is above what enters pressure by itself, so pressure
+    /// with it is the commit charge's alone.
+    #[test]
+    fn ample_physical_ram_is_above_the_pressure_line() {
+        assert!(!physical_ample_at(0));
+        assert!(!physical_ample_at(4 * GIB - 1));
+        assert!(physical_ample_at(4 * GIB));
+        assert!(physical_ample_at(9786 * MIB));
+        // Pressure entered on commit alone, as measured.
+        assert!(next_pressure(false, 9786 * MIB, 4005 * MIB));
+        assert!(!next_pressure(false, 4 * GIB, 16 * GIB));
     }
 
     #[test]

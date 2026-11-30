@@ -699,22 +699,13 @@ fn shared_pool_limit() -> u64 {
         return 0;
     }
     if let Some(custom) = configured_shadow_pool_bytes() {
-        let (crit_cap, press_cap) = if crate::residency::small_host_ram() {
-            (64 << 20, 128 << 20)
-        } else {
-            // Keep a 256 MiB floor on 32 GiB+ hosts even under critical_commit:
-            // transient shadow buffers are immediately re-allocated on the next
-            // frame, so trimming below 256 MiB saves zero commit while causing
-            // tens of thousands of synchronous MakeResident + mapped() stalls.
-            (256 << 20, 384 << 20)
-        };
-        return if crate::residency::critical_commit() {
-            custom.min(crit_cap)
-        } else if crate::residency::pressured() {
-            custom.min(press_cap)
-        } else {
-            custom
-        };
+        return configured_pool_limit(
+            custom,
+            crate::residency::small_host_ram(),
+            crate::residency::critical_commit(),
+            crate::residency::pressured(),
+            crate::residency::physical_ample(),
+        );
     }
     if crate::residency::critical_commit() {
         if crate::residency::small_host_ram() {
@@ -732,6 +723,38 @@ fn shared_pool_limit() -> u64 {
         96 << 20
     } else {
         512 << 20
+    }
+}
+
+/// [`shared_pool_limit`] with `VICTORY_SHADOW_POOL_MB` given (`custom`
+/// bytes). These buffers are system RAM (`D3D12_MEMORY_POOL_L0`), not the
+/// card's: the card's room plays no part.
+///
+/// Under [`crate::residency::pressured`] with plenty of RAM free
+/// (`physical_ample`: the pressure is the commit charge alone) the size asked
+/// for stays. The pool is recycled ~98% of the time (1.87 M hits against 35 k
+/// misses, `2f53b76`): halved to 384 MiB it trimmed 28,046 idle buffers that
+/// were made again a moment later (24,876 misses of 64 KiB), each a
+/// `CreateCommittedResource`, which gives no commit back while the same
+/// bytes are taken again, and pressure there never cleared. Low commit
+/// ([`crate::residency::critical_commit`], < 1.5 GiB) still caps it at once,
+/// at the next buffer given back.
+fn configured_pool_limit(custom: u64, small_ram: bool, critical: bool, pressured: bool, physical_ample: bool) -> u64 {
+    let (crit_cap, press_cap) = if small_ram {
+        (64 << 20, 128 << 20)
+    } else {
+        // Keep a 256 MiB floor on 32 GiB+ hosts even under critical_commit:
+        // transient shadow buffers are immediately re-allocated on the next
+        // frame, so trimming below 256 MiB saves zero commit while causing
+        // tens of thousands of synchronous MakeResident + mapped() stalls.
+        (256 << 20, 384 << 20)
+    };
+    if critical {
+        custom.min(crit_cap)
+    } else if pressured && (small_ram || !physical_ample) {
+        custom.min(press_cap)
+    } else {
+        custom
     }
 }
 
@@ -1383,7 +1406,27 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{SMALL_SPARE, SparePool};
+    use super::{SMALL_SPARE, SparePool, configured_pool_limit};
+
+    /// The pool size asked for stays under pressure of the commit charge
+    /// alone (plenty of RAM free); low commit, or pressure on a 16 GiB host
+    /// or with little RAM free, caps it as before.
+    #[test]
+    fn commit_pressure_alone_keeps_the_pool_asked_for() {
+        const MB: u64 = 1 << 20;
+        let custom = 768 * MB;
+        // (small_ram, critical, pressured, physical_ample)
+        assert_eq!(configured_pool_limit(custom, false, false, false, false), custom);
+        assert_eq!(configured_pool_limit(custom, false, false, true, true), custom);
+        assert_eq!(configured_pool_limit(custom, false, false, true, false), 384 * MB);
+        assert_eq!(configured_pool_limit(custom, false, true, true, true), 256 * MB);
+        assert_eq!(configured_pool_limit(custom, false, true, false, true), 256 * MB);
+        assert_eq!(configured_pool_limit(custom, true, false, true, true), 128 * MB);
+        assert_eq!(configured_pool_limit(custom, true, true, true, true), 64 * MB);
+        // Never above what was asked for.
+        assert_eq!(configured_pool_limit(200 * MB, false, false, true, false), 200 * MB);
+        assert_eq!(configured_pool_limit(200 * MB, false, true, false, false), 200 * MB);
+    }
 
     /// A large buffer given back evicts older large ones, not the small
     /// ones (while those hold at most a quarter of the limit).
