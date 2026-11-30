@@ -128,6 +128,21 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
   - `VICTORY_THIN_THREADS`, `VICTORY_WIDE_THREADS`, `VICTORY_PIPELINE_WORKERS` were not changed: this log cannot separate "title threads starved" from "title waiting on its own pacing" (the submitting thread waited for the card only `0.0–6.7 ms`). A/B them one at a time in Mode 2 (e.g. `VICTORY_THIN_THREADS=3`, then `VICTORY_VIEW_THREADS=4`, which sizes both the `victory-records` pool, 6 by default, and the `victory-views` pool, 4) and compare `nothing of ours queued … title had not submitted` and THIN CPU/frame.
 - **What to look for in the next log:** the `(by the check that refused: …)` suffix names the remaining refusals; `too much at once` should be gone. `shadow buffer pool … trim=` should stay near its value at the first `host memory pressure` line, `64K` misses should flatten, and the pool should be allowed to grow toward `768 MB`. If `critical_commit` is ever reached, trimming to `256 MiB` there is expected.
 
+### Stutter Round 4 — `BEHIND_PLACED` Cut + Severe Foliage/Tree Flicker Fixes (Current Push, on `265f329`)
+- **`265f329` verification (`09:14–09:16Z` city run):**
+  - Round 3 Target 2 (`residency::physical_ample` + `configured_pool_limit`) completely stopped the `64K` shadow-pool miss storm after warm-up (`64K` misses held flat at `11,347` across `09:16:22..34`, pool steady at `733–767 MB`, `98.3%` hit rate; outdoors reached **`30.7–30.9 FPS`** at `99%` GPU busy!).
+  - Round 3 Target 1 (`lay_out` + always-on refusal counters) eliminated `too much at once` (`0.00`) and revealed that **100.00% of all remaining `card_steps` GPU stalls (`4.4–11.1 ms/frame`, sum `21.33` across 110 logged seconds)** were ONE check: **`behind a copy at its place` (`BEHIND_PLACED`)**!
+- **City stutter fix — `BEHIND_PLACED` same-list cut (`crates/victory-gpu/src/host/card_steps.rs`, `host.rs`, `list.rs`, `draw.rs`):**
+  - Root cause: `card_steps::cut_for` can only split *between* `HostList`s (`place(reader) >= place(placed) + 1`). When a title command list recorded `CopyBufferRegion` (`Step::Placed`) and a later draw/fill (`Step::Fill`) in the **same** `HostList`, `cut_for` returned `None`, causing `card_steps` to refuse with `BEHIND_PLACED` and stall the submit thread `4.4–11.1 ms` waiting for all flights on the GPU.
+  - Fix: `list::cut_after_placed` (active when `host::cut_placed_lists()` — `VICTORY_RELAY=2` + `VICTORY_CARD_STEPS>0` + `VICTORY_PLACED_ORDER=1` — and `queue::cuts()` are on) closes the current `HostList` right after `place_copy`, pushes it to `list.earlier`, opens a fresh `HostList`, and calls `draw::State::replay(host)`. `buffer_copy` drops its `&HostList` borrow before cutting (zero aliasing UB). Now `card_steps::cut_for` splits cleanly right behind `Step::Placed` with zero GPU wait!
+  - Cross-flight safety fix in `draw::State::replay`: clears `fresh_tables` and `template_tables` on a cut so the new `HostList` never binds a `FreshTable` whose constant-buffer scratch lived in the earlier `HostList` (which can land and recycle first when `cut_for` or `WaitRegMem` splits them across flights).
+- **Severe bush/tree foliage flicker & city RT/thread fixes (`scripts/play-7500f-6700xt.ps1`):**
+  - `VICTORY_KEEP_SHOWN`: `'2'` → `'1'` (upstream `play-amd.ps1` default). `'2'` kept `250,073` completely unrelated 2D texture rewrites (`Kin::Other`) showing the old wrong texture in rewritten bindless slots — #1 cause of alpha-clip bush/tree leaf flickering during city streaming.
+  - `VICTORY_GUARD_HOT`: `'50'` → `'0'` (matches `play-amd.ps1`). 50 ms unguarded rest windows on hot CPU-written buffers delayed foliage/instance/transform updates.
+  - `VICTORY_SKIP_COMPUTE_NAMES`: added `CS_RaytraceVBuffer_RayBinning,CS_ScreenProbes_TraceRays` (matching `play-amd.ps1`, keeping `02384a60fda6f2d0` and keeping `CS_ScreenProbes_ActivateRays` running) so unresolved ray-probe passes stop wasting GPU compute and polluting probe buffers.
+  - `VICTORY_TITLE_PRIORITIES`: `'0'` → `'1'` (matches `play-amd.ps1`, letting GTA VI's main/render threads keep priority on 6C/12T).
+  - `VICTORY_JOIN_PARTS`: `'12'` → `'8'` (matches `play-amd.ps1`, avoiding `40.9 ms` `behind` thread / `93 MB` copy spikes that stalled present `27.2 ms`).
+
 ---
 
 ## 4. Current Measured Baseline (`2f53b76`, `08:41–08:45Z` `THIN=1/4t` run — pre-Round-3 push)

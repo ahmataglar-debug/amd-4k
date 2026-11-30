@@ -977,17 +977,65 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// Cuts a list into a fresh host list right after a placed buffer copy
+/// (`Step::Placed`) so `card_steps::cut_for` can split the submission behind
+/// the copy when later fills or copies in the same title list read its
+/// destination (avoiding `BEHIND_PLACED` full GPU stalls).
+#[cfg(windows)]
+fn cut_after_placed(this: This) {
+    if this.is_null() || !crate::host::cut_placed_lists() || !crate::queue::cuts() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records. No `&HostList`
+    // reference is held across this call.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        return;
+    };
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        // The part ending in the placed copy keeps its waits; the new part
+        // needs no extra wait and joins the same submission unless
+        // `card_steps::cut_for` splits between them.
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
 /// A copy of title memory that `list` records: on the card at its place in
 /// the list ([`crate::host::HostList::place_copy`]), or at submission.
 #[cfg(windows)]
-fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
+fn buffer_copy(this: This, to: *mut u8, from: *const u8, len: usize) {
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let placed = {
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        if list.place_copy(to as usize, from as usize, len) {
+            true
+        } else {
+            list.defer_copy(to, from, len);
+            false
+        }
+    };
+    if placed {
         with_state(this, |_, state| state.copied());
-    } else {
-        list.defer_copy(to, from, len);
+        cut_after_placed(this);
     }
 }
 
@@ -1001,11 +1049,10 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        buffer_copy(this, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1034,13 +1081,13 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
-            return;
-        };
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            let Some(list) = host_list(this) else {
+                return;
+            };
             if unlike(dst, src) {
                 return;
             }
@@ -1090,7 +1137,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]

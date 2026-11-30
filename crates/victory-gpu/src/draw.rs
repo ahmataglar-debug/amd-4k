@@ -1502,6 +1502,13 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // A cut may split the parts before and after into separate flights
+        // (`WaitRegMem` or `card_steps::cut_for`): clear per-list table caches
+        // so the new host list never binds a `FreshTable` whose constant-buffer
+        // scratch belonged to an earlier host list that can land and recycle
+        // first. `self.dynamic` stays held on `State` until the last part lands.
+        self.fresh_tables.clear();
+        self.template_tables.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }

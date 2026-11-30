@@ -4980,6 +4980,14 @@ fn late_line(frames: f64) {
     }
 }
 
+/// Whether `list.rs` cuts a command list into a fresh host list right after a
+/// placed buffer copy (`Step::Placed`) so [`card_steps::cut_for`] can split
+/// the submission behind the copy instead of refusing the whole submission
+/// with `BEHIND_PLACED` and stalling on the GPU.
+pub(crate) fn cut_placed_lists() -> bool {
+    relay_exact() && card_steps::stage() > 0 && card_steps::placed_order()
+}
+
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;

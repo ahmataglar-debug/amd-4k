@@ -113,15 +113,18 @@ $envMap = [ordered]@{
     VICTORY_WIDE_SPIN                  = '0'
     VICTORY_LAND_THREADS               = '2'
     VICTORY_LAND_SKIP                  = '1'
-    VICTORY_TITLE_PRIORITIES           = '0'
+    VICTORY_TITLE_PRIORITIES           = '1'
     VICTORY_STAGE3_UNPIN_AFFINITY      = '1'
     VICTORY_MAP_SAME                   = '1'
     VICTORY_WAIT_RESIDENT              = 'textures'
     VICTORY_GAMEPLAY_PSO_FRAME_MS      = '14'
     VICTORY_HEAP_RECHECK               = '0'
-    VICTORY_KEEP_SHOWN                 = '2'
+    # Keep only moved/resized views of the same texture (Kin::Same|Moved|Sized);
+    # '2' kept 250k unrelated 2D textures (Kin::Other) showing in rewritten slots -> severe foliage/tree flicker.
+    VICTORY_KEEP_SHOWN                 = '1'
     VICTORY_STORE_BESIDE               = '1'
-    VICTORY_GUARD_HOT                  = '50'
+    # Disable GUARD_HOT rest windows (matches play-amd.ps1): 50ms unguarded rests caused stale foliage/instance updates.
+    VICTORY_GUARD_HOT                  = '0'
     VICTORY_GUARD_REST                 = '3000'
     # --- Phase 2: CPU Lock, Write-Fault, Descriptor & Plane Upload Fixes ---
     VICTORY_FAULT_UNLOCKED             = '1'
@@ -170,7 +173,7 @@ $envMap = [ordered]@{
     VICTORY_SHADOW_POOL_MB             = '768'
     VICTORY_DEFER_RESIDENT             = '1'
     VICTORY_LANE_CORE                  = '1'
-    VICTORY_JOIN_PARTS                 = '12'
+    VICTORY_JOIN_PARTS                 = '8'
     VICTORY_CARD_STEPS                 = '2'
     VICTORY_PLACED_ORDER               = '1'
     VICTORY_CARD_AWAKE                 = '1'
@@ -194,10 +197,10 @@ $envMap = [ordered]@{
     VICTORY_MAP_THREADS                = '1'
     VICTORY_DSTORAGE_STAGING_MB        = '128'
     VICTORY_D3D12_DRED                 = 'faults'
-    # Keep CS_ScreenProbes_ActivateRays + CS_RaytracingResolve + CS_RTDistantShadow skipped:
-    # enabling them triggers 150+ multi-second AMD RT PSO compiles (33->13 FPS) AND 16x16 white probe boxes!
+    # Match play-amd.ps1 RT skip list (+ 02384a60fda6f2d0 ActivateRays variant):
+    # running TraceRays/RayBinning without Resolve wastes GPU compute and pollutes probe buffers (foliage/ambient flicker).
     VICTORY_KEEP_ACTIVATE_RAYS         = '0'
-    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow,02384a60fda6f2d0'
+    VICTORY_SKIP_COMPUTE_NAMES         = 'CS_RaytracingResolve,CS_RTDistantShadow,CS_RaytraceVBuffer_RayBinning,CS_ScreenProbes_TraceRays,02384a60fda6f2d0'
 
     # --- Faz 1: Copy-Back Kesintisi (21 MB -> ~0.6 MB/kare; kucuk exposure tamponlari korunur) ---
     VICTORY_GPU_BACK_MAX_KB            = '1024'
