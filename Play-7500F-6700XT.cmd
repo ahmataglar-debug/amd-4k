@@ -21,8 +21,8 @@ echo   GTA VI - VIctory-AMD 12GB Tuned (6-Core Ryzen + 12GB Radeon / RX 6700 XT)
 echo   In-game: F8 / Middle Click = Mouse Camera   ^|   F1 = Settings Menu
 echo ==========================================================================
 echo.
-echo   1. DAILY PLAY (RECOMMENDED - 12GB VRAM Safe + Mirror/Lighting Fixes + Quiet Log)
-echo      (Smoothest mode: ENHANCED_BARRIERS=0, PC Mouse/KB controls, RUST_LOG=warn)
+echo   1. DAILY PLAY (RECOMMENDED - 12GB VRAM Safe + THIN=1 Async Recording + Quiet Log)
+echo      (Smoothest mode: THIN=1/5t, ENHANCED_BARRIERS=0, PC Mouse/KB, RUST_LOG=warn)
 echo.
 echo   2. DIAGNOSTIC PLAY: Mode 1 + Detailed FPS / Stutter Telemetry Log
 echo      (Run once after updating victory.exe to capture FPS/stutter metrics)
@@ -30,7 +30,7 @@ echo.
 echo   3. ENHANCED BARRIERS TEST: Mode 2 + ENHANCED_BARRIERS=1
 echo      (Tests Enhanced Barriers with legal_state fixes; verbose log)
 echo.
-echo   4. CPU THIN TEST: Mode 2 + THIN=1 (4 background list-translation threads)
+echo   4. SYNC RECORDING FALLBACK: Mode 2 + THIN=0 (synchronous list recording)
 echo.
 echo   Q. Quit
 echo.

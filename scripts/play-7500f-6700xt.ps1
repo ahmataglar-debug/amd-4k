@@ -69,26 +69,26 @@ $keepEnv = @('VICTORY_HOME', 'VICTORY_ADAPTER', 'VICTORY_CONFIG', 'VICTORY_GAME_
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keepEnv } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
 $useEnhanced = '0'
-$useThin = '0'
+$useThin = '1'
 $quietLog = $true
 $modeLabel = ''
 
 switch ($Mode) {
     '1' {
-        $useEnhanced = '0'; $useThin = '0'; $quietLog = $true
-        $modeLabel = 'Series S 720p | DAILY PLAY (12GB VRAM Safe + Mirror/Lighting Fixes + Quiet Log)'
+        $useEnhanced = '0'; $useThin = '1'; $quietLog = $true
+        $modeLabel = 'Series S 720p | DAILY PLAY (12GB VRAM Safe + THIN=1 Async Recording + Quiet Log)'
     }
     '2' {
-        $useEnhanced = '0'; $useThin = '0'; $quietLog = $false
+        $useEnhanced = '0'; $useThin = '1'; $quietLog = $false
         $modeLabel = 'Series S 720p | DIAGNOSTIC PLAY (Mode 1 + Detailed FPS/Stutter Telemetry)'
     }
     '3' {
-        $useEnhanced = '1'; $useThin = '0'; $quietLog = $false
+        $useEnhanced = '1'; $useThin = '1'; $quietLog = $false
         $modeLabel = 'Series S 720p | ENHANCED BARRIERS TEST (Verbose Log)'
     }
     '4' {
-        $useEnhanced = '0'; $useThin = '1'; $quietLog = $false
-        $modeLabel = 'Series S 720p | CPU THIN TEST (Mode 2 + THIN=1, 4 threads)'
+        $useEnhanced = '0'; $useThin = '0'; $quietLog = $false
+        $modeLabel = 'Series S 720p | SYNC RECORDING FALLBACK (THIN=0, Verbose Log)'
     }
 }
 
@@ -182,7 +182,7 @@ $envMap = [ordered]@{
     VICTORY_RELAY                      = '2'
     VICTORY_RELAY_COPY                 = '1'
     VICTORY_FETCH_CHECK                = '0'
-    VICTORY_LATE_WAIT_LISTS            = '96'
+    VICTORY_LATE_WAIT_LISTS            = '256'
     VICTORY_SETTLE_ROOM                = '1'
     VICTORY_TABLE_STAGES               = '1'
     VICTORY_WIDE_BACK                  = '1'
@@ -259,7 +259,7 @@ $envMap = [ordered]@{
     # WDDM'e iade edilirse stale shader okumalari 0x887A0006 GPU page fault atiyor!
     VICTORY_KEEP_FREED                 = '1'
     VICTORY_ALLOCATOR_TRIM             = '1'
-    VICTORY_ALLOCATOR_TRIM_S           = '90'
+    VICTORY_ALLOCATOR_TRIM_S           = '300'
     VICTORY_BUDGET_PACK                = '1'
     VICTORY_LIST_POOL_IDLE_S           = '30'
     VICTORY_TEXTURE_POOL               = '1'
@@ -300,7 +300,7 @@ $envMap = [ordered]@{
 }
 
 if ($useThin -eq '1') {
-    $envMap['VICTORY_THIN_THREADS'] = '4'
+    $envMap['VICTORY_THIN_THREADS'] = '5'
 }
 
 foreach ($k in $envMap.Keys) { Set-Item "Env:$k" $envMap[$k] }

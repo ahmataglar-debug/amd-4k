@@ -233,6 +233,14 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     let Some(job) = JOB.get().filter(|_| started) else {
         return false;
     };
+    // Gate worker kicks to at most once per frame: both `early_textures` and
+    // `heap_buffers` call `kick()` in the same frame, which otherwise ran two
+    // full staging passes per frame (36-41 ms/frame on `victory-heap`).
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_FRAME.load(Relaxed) == frame || LAST_FRAME.swap(frame, Relaxed) == frame {
+        return true;
+    }
     *lock(&job.heap) = Some(HeldHeap::new(heap));
     job.wake.notify_one();
     true

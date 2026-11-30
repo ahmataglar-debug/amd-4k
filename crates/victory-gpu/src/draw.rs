@@ -508,9 +508,9 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables made afresh in this list: (host heap id, slot count, 128-bit content hash) →
+    /// first dynamic slot and cross-table texture mask.
+    fresh_tables: std::collections::HashMap<(u64, u32, u64, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -2775,7 +2775,7 @@ impl State {
         let due_cap = if baking {
             1 << 16
         } else if on_worker_pass {
-            if room { 2048 } else { 512 }
+            if room { 1024 } else { 512 }
         } else {
             4096
         };
@@ -4134,7 +4134,10 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (128-bit content hash of record words).
+            // For `n <= 64`, key by content across different ring-buffer `table`
+            // addresses (RAZDA4A-XEN Wave 14+15); for `n > 64`, mix `table` into
+            // the high lane so huge bindless tables stay address-scoped.
             // Capture the first 64 slot headers on the stack so the fill loop
             // below avoids re-reading title memory a second time.
             let mut cached_words = [[0u32; 3]; 64];
@@ -4149,15 +4152,35 @@ impl State {
                     }
                     h.add(w);
                 }
-                (table, n, h.0)
+                let h1 = if n <= 64 { h.1 } else { h.1 ^ table.wrapping_mul(0x9E37_79B9_7F4A_7C15) };
+                (host.id(), n, h.0, h1)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let once = ready_once() && selected.is_empty() && !group.has_uav;
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                let orig_table = known.orig_table;
+                let tex_mask = known.tex_mask;
+                if orig_table != table
+                    && let Some(title) = heap.index(table).filter(|at| at + n <= host.count())
+                {
+                    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
+                    let mut bits = tex_mask;
+                    while bits != 0 {
+                        let k = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        host.texture_slot_tabled(title + k, true);
+                        host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                    }
+                    if !spans.is_empty() {
+                        staged.push((table, n));
+                    }
+                }
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
@@ -4235,7 +4258,19 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    orig_table: table,
+                    tex_mask: 0,
+                    epoch: 0,
+                    ready: Vec::new(),
+                },
+            );
+            let miss_depth_before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((miss_depth_before.0, false));
+            let mut miss_tex_mask = 0u64;
             if !spans.is_empty() {
                 staged.push((table, n));
             }
@@ -4326,8 +4361,13 @@ impl State {
                                     }
                                 }
                             }
-                            if mirror_after && let Some(title) = title_first {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            if mirror_after {
+                                if k < 64 {
+                                    miss_tex_mask |= 1u64 << k;
+                                }
+                                if let Some(title) = title_first {
+                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                }
                             }
                             continue;
                         }
@@ -4377,12 +4417,15 @@ impl State {
                             // (its texture is up to date now), and made in
                             // place as the texture pass would have made it,
                             // for a shader that picks it by index all the same.
-                            if let Some(title) = title_first
-                                && crate::descriptor::host::is_texture_view(&view)
-                            {
-                                host.texture_slot_tabled(title + k, kind.is_some());
-                                if kind.is_some() {
-                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            if crate::descriptor::host::is_texture_view(&view) {
+                                if kind.is_some() && k < 64 {
+                                    miss_tex_mask |= 1u64 << k;
+                                }
+                                if let Some(title) = title_first {
+                                    host.texture_slot_tabled(title + k, kind.is_some());
+                                    if kind.is_some() {
+                                        host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                    }
                                 }
                             }
                         }
@@ -4396,6 +4439,15 @@ impl State {
                 }
             });
             copy_batch.flush();
+            let miss_depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((miss_depth_before.0, miss_depth_before.1 || miss_depth));
+            if let Some(known) = self.fresh_tables.get_mut(&key) {
+                known.tex_mask = miss_tex_mask;
+                if once {
+                    known.epoch = list.epoch();
+                    known.ready.push((reader, miss_depth));
+                }
+            }
             made.push((slot, first * 32));
         }
         made
@@ -5388,6 +5440,12 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// Original title-heap GPU address this dynamic range was populated from,
+    /// so cross-table content hits (`orig_table != table`) still mark the new
+    /// title slots tabled and mirror any texture slots in `tex_mask`.
+    orig_table: u64,
+    /// Bitmask of slots `k < 64` holding texture SRVs read by the shader.
+    tex_mask: u64,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
@@ -5412,10 +5470,10 @@ fn table_stages() -> bool {
 
 
 
-/// A hash of records' words: 64 bits, two multiplications a record. (The
-/// standard library's took 3 % of the recording threads' time.)
+/// A 128-bit hash of records' words: two independent lanes so content-addressed
+/// `FreshTable` keys never collide across different ring-buffer table addresses.
 #[derive(Default)]
-struct RecordHash(u64);
+struct RecordHash(u64, u64);
 
 impl RecordHash {
     fn add(&mut self, [a, b, c]: [u32; 3]) {
@@ -5426,6 +5484,8 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+        let second = fold(self.1 ^ u64::from(c) ^ 0x9E37_79B9_7F4A_7C15, words ^ 0xBF58_476D_1CE4_E5B9);
+        self.1 = fold(second ^ first, self.1.rotate_left(31) ^ 0x94D0_49BB_1331_11EB) ^ second;
     }
 }
 
