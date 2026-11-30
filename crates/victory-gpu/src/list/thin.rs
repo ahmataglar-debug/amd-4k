@@ -194,6 +194,8 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// A caller of [`for_external`] is waiting for `scheduled` to clear.
+    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -235,6 +237,9 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if inner.waiting_for_back {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -652,6 +657,34 @@ extern "system" fn clear_dsv(
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
+}
+
+/// Flushes a thin list's pending chunks and returns its underlying host list
+/// for synchronous external recording (`crate::external::record`), or passes
+/// a non-thin host list straight through.
+pub(crate) fn for_external(this: This) -> Option<This> {
+    if this.is_null() {
+        return None;
+    }
+    if super::host_list(this).is_some() {
+        return Some(this);
+    }
+    let front = front(this);
+    if front.closed {
+        return None;
+    }
+    front.hand_over();
+    let recording = front.recording.as_ref()?;
+    let mut inner = held(&recording.inner);
+    if inner.scheduled {
+        inner.waiting_for_back = true;
+        inner = recording
+            .moved
+            .wait_while(inner, |i| i.scheduled)
+            .unwrap_or_else(|e| e.into_inner());
+        inner.waiting_for_back = false;
+    }
+    (inner.back != 0).then_some(inner.back as This)
 }
 extern "system" fn copy_texture_region(
     this: This,

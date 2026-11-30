@@ -379,6 +379,10 @@ impl Stage {
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
+    /// Lays premultiplied colour over an RGBA8 target (blend ONE,
+    /// INV_SRC_ALPHA, add): a title's UI layer put over its finished frame
+    /// (frame generation's HUD-less colour is the target before it).
+    pub(crate) over: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -790,6 +794,7 @@ impl HostPipeline {
             let stage_spans = precompute_stage_spans(&bound);
             return Some(HostPipeline {
                 compute: true,
+                over: false,
                 mesh: false,
                 pso,
                 root,
@@ -886,6 +891,7 @@ impl HostPipeline {
             let stage_spans = precompute_stage_spans(&bound);
             return Some(HostPipeline {
                 compute: false,
+                over: false,
                 mesh: true,
                 pso,
                 root,
@@ -1007,6 +1013,15 @@ impl HostPipeline {
         let stage_spans = precompute_stage_spans(&bound);
         Some(HostPipeline {
             compute: false,
+            over: {
+                let b = &g.blend.RenderTarget[0];
+                g.targets.NumRenderTargets == 1
+                    && g.targets.RTFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && b.BlendEnable.as_bool()
+                    && b.SrcBlend == D3D12_BLEND_ONE
+                    && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
+                    && b.BlendOp == D3D12_BLEND_OP_ADD
+            },
             mesh: false,
             pso,
             root,

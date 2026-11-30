@@ -53,6 +53,7 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1080to1440", "1080P TO 1440P"), ("1440", "2560X1440 NATIVE"), ("900to1440", "900P TO 1440P"), ("720to1440", "720P TO 1440P"), ("4k", "3840X2160 (4K)")], live: false },
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (STOCK)"), ("626", "1113X626 (FAST)"), ("540", "960X540 (FASTEST)"), ("900", "1600X900"), ("1080", "1920X1080")], live: false },
     Item { var: "VICTORY_FRAME_INTERVAL_MS", label: "FRAME RATE CAP", values: &[("0", "UNCAPPED"), ("16.667", "60 FPS"), ("25", "40 FPS"), ("33.333", "30 FPS")], live: false },
+    Item { var: "VICTORY_FIDELITYFX_FRAMEGEN", label: "AMD FSR 3.1 FRAME GEN", values: OFF_ON, live: false },
     Item { var: FPS_LINE, label: "FPS COUNTER (TOP LEFT)", values: ON_OFF, live: true },
     Item { var: "VICTORY_ENHANCED_BARRIERS", label: "ENHANCED BARRIERS (RDNA2)", values: ON_OFF, live: false },
     Item { var: "VICTORY_EXACT_RAW_TWINS", label: "EXACT RAW TWINS (FOLIAGE)", values: ON_OFF, live: false },
@@ -97,7 +98,16 @@ fn fps_line() -> Option<String> {
     } else {
         "  FOOT: F/CAPS"
     };
-    Some(format!("FPS: {:.1}{mode}", f64::from(tenths) / 10.0))
+    let shown = super::METER_SHOWN_FPS_TENTHS.load(Ordering::Relaxed);
+    if shown > 0 {
+        Some(format!(
+            "FG: {:.1} (NAT: {:.1}){mode}",
+            f64::from(shown) / 10.0,
+            f64::from(tenths) / 10.0
+        ))
+    } else {
+        Some(format!("FPS: {:.1}{mode}", f64::from(tenths) / 10.0))
+    }
 }
 
 fn focused() -> bool {

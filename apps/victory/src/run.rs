@@ -111,6 +111,24 @@ pub fn run(
         cfg.cache_subdir("images")?
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Optional PC AMD FidelityFX upscaler + FSR 3.1.6 Frame Generation:
+    // activated before HLE registry creation whenever VICTORY_FIDELITYFX_DIR is
+    // provided alongside VICTORY_FIDELITYFX_FRAMEGEN=1/4 or VICTORY_FSR_PC=1.
+    let fg_requested = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "4"));
+    let fsr_pc_requested = std::env::var("VICTORY_FSR_PC").is_ok_and(|v| v.trim() == "1");
+    if (fg_requested || fsr_pc_requested)
+        && let Ok(dir) = std::env::var("VICTORY_FIDELITYFX_DIR")
+        && !dir.trim().is_empty()
+    {
+        let dir_path = Path::new(dir.trim());
+        match victory_hle::modules::fidelityfx::use_host_dir(dir_path) {
+            Ok(()) => println!("fidelityfx     host PC provider from {}", dir_path.display()),
+            Err(why) => {
+                tracing::warn!(folder = %dir_path.display(), error = %why, "FidelityFX PC provider unavailable; falling back to console DLL");
+            }
+        }
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the

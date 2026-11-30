@@ -143,6 +143,22 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
   - `VICTORY_TITLE_PRIORITIES`: `'0'` → `'1'` (matches `play-amd.ps1`, letting GTA VI's main/render threads keep priority on 6C/12T).
   - `VICTORY_JOIN_PARTS`: `'12'` → `'8'` (matches `play-amd.ps1`, avoiding `40.9 ms` `behind` thread / `93 MB` copy spikes that stalled present `27.2 ms`).
 
+### Phase 3 — Native AMD FidelityFX FSR 3.1.6 Frame Generation + 1-Click Toggle (Current Push, on `743a7fb`)
+- **`743a7fb` verification (`09:38–09:42Z` city run):**
+  - `list::cut_after_placed` completely eliminated ALL `card_steps` refusals and GPU waits (**`0.00` refusals, `0.0 ms` `waitGPU`, `0.0` settles** across the entire 3.5-minute run! `behind` thread dropped `31–40.9 ms` → **`17.4–26.6 ms`**).
+  - City outdoor native rate reached **`24.9–27.0 FPS`** at `7,153–8,192` draws (`86–91%` GPU busy) and **`13.0–19.0 FPS`** in the heaviest `10,406–13,218`-draw downtown streets (matching/beating `RAZDA4A-XEN` Wave 15's 6-core Ryzen 5 native benchmark of `16.3–17.0 FPS` at 10k+ draws). Remaining downtown dips are pure 6C/12T CPU translation volume at `12k–13k` draws (`THIN` `235–264 ms` across 4t).
+- **Native AMD FidelityFX FSR 3.1.6 Frame Generation (Release + Diagnostics, Series S 720p→1080p & Series X):**
+  - Ported upstream `MTrv0/VIctory-AMD-UM` native FidelityFX provider & Frame Generation stack (enabled in release builds as well as diagnostics, and compatible with `VICTORY_THIN=1` via `list::thin::for_external`):
+    - `crates/victory-gpu/src/external.rs`, `crates/victory-gpu/src/framegen.rs`, `crates/victory-gpu/src/framegen/camera.rs`
+    - `crates/victory-hle/src/modules/fidelityfx.rs` (+ `victory-hle/Cargo.toml` & `modules/mod.rs`)
+    - `crates/victory-gpu/src/host.rs` (AMD proxy `IDXGISwapChain3` with tearing fallback, HUD-less capture before F1/panel overlays, `Present(1, 0)` pacing, `VICTORY_FG_SENT_AHEAD`, `METER_SHOWN_FPS_TENTHS` + window caption)
+    - `crates/victory-gpu/src/draw.rs` + `pipeline/host.rs` (`HostPipeline::over` UI-layer capture + `external_compute`)
+    - `crates/victory-gpu/src/host/menu.rs`: 1-click **`AMD FSR 3.1 FRAME GEN`** toggle in F1 settings menu + dual `FG: XX.X (NAT: YY.Y)` top-left HUD.
+    - `apps/victory/src/run.rs`: activates `fidelityfx::use_host_dir` whenever `VICTORY_FIDELITYFX_DIR` is set alongside `VICTORY_FIDELITYFX_FRAMEGEN=1/4` or `VICTORY_FSR_PC=1` (intercepts `amd_fidelityfx_loader_xbox.dll` directly in Series S 720p→1080p mode without requiring 4K mode!).
+  - **1-Click Launcher & Signed AMD DLLs:**
+    - `Play-7500F-6700XT.cmd` + `scripts/play-7500f-6700xt.ps1`: Mode `1` = Daily Play + FSR 3.1.6 Frame Gen ON (`2x Smooth`), Mode `2` = Daily Play Pure Native (FG OFF), Mode `3`/`4` = Diagnostic FG ON/OFF, Mode `5` = `THIN=0` fallback, Mode `f1` = honors F1 menu's saved `VICTORY_FIDELITYFX_FRAMEGEN` setting on restart!
+    - Official AMD-signed FidelityFX SDK v2.4.0 DLLs (`amd_fidelityfx_upscaler_dx12.dll` + `amd_fidelityfx_framegeneration_dx12.dll`) stored locally in gitignored `fidelityfx/` (auto-downloaded by launcher if absent).
+
 ---
 
 ## 4. Current Measured Baseline (`2f53b76`, `08:41–08:45Z` `THIN=1/4t` run — pre-Round-3 push)

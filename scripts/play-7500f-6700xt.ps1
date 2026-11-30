@@ -1,7 +1,7 @@
 # VIctory-AMD Tuned Launcher for AMD Ryzen 5 7500F (6c/12t Zen 4) + RX 6700 XT (12 GB) + 32 GB RAM
 # Clean, bisectable profiles built on play-amd.ps1's proven-stable baseline.
 param(
-    [ValidateSet('1', '2', '3', '4')][string]$Mode = '1',
+    [ValidateSet('1', '2', '3', '4', '5', 'f1')][string]$Mode = '1',
     [switch]$NoBackup
 )
 
@@ -70,25 +70,62 @@ Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Na
 
 $useEnhanced = '0'
 $useThin = '1'
+$useFrameGen = '0'
 $quietLog = $true
 $modeLabel = ''
 
 switch ($Mode) {
     '1' {
-        $useEnhanced = '0'; $useThin = '1'; $quietLog = $true
-        $modeLabel = 'Series S 720p | DAILY PLAY (12GB VRAM Safe + THIN=1 Async Recording + Quiet Log)'
+        $useEnhanced = '0'; $useThin = '1'; $useFrameGen = '1'; $quietLog = $true
+        $modeLabel = 'Series S 720p | DAILY PLAY + AMD FSR 3.1.6 FRAME GEN (2x Smooth, Quiet Log)'
     }
     '2' {
-        $useEnhanced = '0'; $useThin = '1'; $quietLog = $false
-        $modeLabel = 'Series S 720p | DIAGNOSTIC PLAY (Mode 1 + Detailed FPS/Stutter Telemetry)'
+        $useEnhanced = '0'; $useThin = '1'; $useFrameGen = '0'; $quietLog = $true
+        $modeLabel = 'Series S 720p | DAILY PLAY - PURE NATIVE (Frame Gen OFF, Quiet Log)'
     }
     '3' {
-        $useEnhanced = '1'; $useThin = '1'; $quietLog = $false
-        $modeLabel = 'Series S 720p | ENHANCED BARRIERS TEST (Verbose Log)'
+        $useEnhanced = '0'; $useThin = '1'; $useFrameGen = '1'; $quietLog = $false
+        $modeLabel = 'Series S 720p | DIAGNOSTIC + AMD FSR 3.1.6 FRAME GEN (Verbose Log)'
     }
     '4' {
-        $useEnhanced = '0'; $useThin = '0'; $quietLog = $false
-        $modeLabel = 'Series S 720p | SYNC RECORDING FALLBACK (THIN=0, Verbose Log)'
+        $useEnhanced = '0'; $useThin = '1'; $useFrameGen = '0'; $quietLog = $false
+        $modeLabel = 'Series S 720p | DIAGNOSTIC - PURE NATIVE (Frame Gen OFF, Verbose Log)'
+    }
+    '5' {
+        $useEnhanced = '0'; $useThin = '0'; $useFrameGen = '0'; $quietLog = $false
+        $modeLabel = 'Series S 720p | SYNC RECORDING FALLBACK (THIN=0, Frame Gen OFF, Verbose Log)'
+    }
+    'f1' {
+        $useEnhanced = '0'; $useThin = '1'; $quietLog = $true
+        if (Test-Path -LiteralPath $settingsPath) {
+            foreach ($line in Get-Content -LiteralPath $settingsPath -Encoding UTF8) {
+                if ($line -match '^\s*VICTORY_FIDELITYFX_FRAMEGEN\s*=\s*(.+)$') {
+                    $v = $Matches[1].Trim()
+                    if ($v -in @('0', '1', '4')) { $useFrameGen = $v }
+                }
+            }
+        }
+        $fgTxt = if ($useFrameGen -ne '0') { 'AMD FSR 3.1.6 FRAME GEN ON' } else { 'PURE NATIVE (FG OFF)' }
+        $modeLabel = "Series S 720p | F1 SAVED SETTING ($fgTxt)"
+    }
+}
+
+$ffxDir = Join-Path $repo 'fidelityfx'
+if ($useFrameGen -ne '0') {
+    $dlls = @('amd_fidelityfx_upscaler_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll')
+    $missingDlls = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $ffxDir $_)) })
+    if ($missingDlls.Count -gt 0) {
+        Write-Host "Downloading official AMD FidelityFX SDK v2.4.0 DLLs into $ffxDir ..."
+        New-Item -ItemType Directory -Force -Path $ffxDir | Out-Null
+        $sdkBase = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin'
+        foreach ($dll in $missingDlls) {
+            & curl.exe -sL "$sdkBase/$dll" -o (Join-Path $ffxDir $dll)
+        }
+        $stillMissing = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $ffxDir $_)) -or (Get-Item (Join-Path $ffxDir $_)).Length -lt 1000000 })
+        if ($stillMissing.Count -gt 0) {
+            Write-Host "WARNING: Could not download AMD FidelityFX DLLs ($($stillMissing -join ', ')). Falling back to Pure Native."
+            $useFrameGen = '0'
+        }
     }
 }
 
@@ -300,8 +337,15 @@ $envMap = [ordered]@{
     VICTORY_LIVE_CONFIG                = $liveCfg
     VICTORY_MENU_FILE                  = $settingsPath
     VICTORY_MENU_PLAY                  = (Join-Path $repo 'Play-7500F-6700XT.cmd')
-    VICTORY_MENU_ARGS                  = $Mode
+    VICTORY_MENU_ARGS                  = 'f1'
     VICTORY_LOG_FILE                   = $logFile
+    VICTORY_FIDELITYFX_FRAMEGEN        = $useFrameGen
+}
+
+if ($useFrameGen -ne '0') {
+    $envMap['VICTORY_FIDELITYFX_DIR'] = $ffxDir
+    $envMap['VICTORY_FSR_PC'] = '1'
+    $envMap['VICTORY_FG_SENT_AHEAD'] = '0'
 }
 
 if ($useThin -eq '1') {

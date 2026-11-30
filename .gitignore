@@ -27,6 +27,7 @@
 /extracted/
 /cache/
 /out/
+/fidelityfx/
 
 # Executables, libraries, symbols
 *.exe

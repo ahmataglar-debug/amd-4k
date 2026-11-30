@@ -42,6 +42,10 @@ mod book;
 #[cfg(windows)]
 mod gpudetile;
 #[cfg(windows)]
+pub mod external;
+#[cfg(windows)]
+mod framegen;
+#[cfg(windows)]
 mod heap_worker;
 #[cfg(windows)]
 mod host;
