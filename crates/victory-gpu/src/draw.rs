@@ -2856,6 +2856,30 @@ impl State {
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // During active gameplay (`frame >= 240`), cap ordinary heap-texture
+        // passes so `VICTORY_TEXTURE_CATCHUP` cannot triple staging to 70-80 ms
+        // per frame indefinitely while a large backlog drains (RAZDA4A-XEN).
+        let (span, bytes_at_most) = if !required && PASS_BUDGET.get().is_none() && frame >= 240 {
+            static GP_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            static GP_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let gp_ms = *GP_MS.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_GAMEPLAY_STAGE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(14)
+            });
+            let gp_mb = *GP_MB.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_GAMEPLAY_STAGE_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(48)
+            });
+            let s = if gp_ms > 0 { span.min(std::time::Duration::from_millis(gp_ms)) } else { span };
+            let b = if gp_mb > 0 { bytes_at_most.min(gp_mb << 20) } else { bytes_at_most };
+            (s, b)
+        } else {
+            (span, bytes_at_most)
+        };
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {

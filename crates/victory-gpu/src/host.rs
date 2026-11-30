@@ -2971,6 +2971,13 @@ ByteAddressBuffer now : register(t0);
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
 groupshared uint4 parts[64];
+uint4 mix4(uint4 h, uint4 v) {
+    uint4 x = (h ^ v) + uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x.yzwx + (h >> 11);
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -2982,7 +2989,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
-    // Eight loads at once: one after the other, each waits for memory.
+    // Eight loads at once, mixed with full-rate RDNA ARX (zero quarter-rate imul32).
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
         uint4 v0 = now.Load4(at + 0u);
@@ -2993,27 +3000,18 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         uint4 v5 = now.Load4(at + 5120u);
         uint4 v6 = now.Load4(at + 6144u);
         uint4 v7 = now.Load4(at + 7168u);
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+        h = mix4(h, v0);
+        h = mix4(h, v1);
+        h = mix4(h, v2);
+        h = mix4(h, v3);
+        h = mix4(h, v4);
+        h = mix4(h, v5);
+        h = mix4(h, v6);
+        h = mix4(h, v7);
     }
     [loop]
     for (; at < hi; at += 1024u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+        h = mix4(h, now.Load4(at));
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
@@ -3022,8 +3020,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     [unroll]
     for (uint s = 32u; s > 0u; s >>= 1u) {
         if (thread < s) {
-            uint4 x = (parts[thread] ^ parts[thread + s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-            parts[thread] = x.yzwx ^ (x >> 15);
+            parts[thread] = mix4(parts[thread], parts[thread + s]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -3031,7 +3028,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     h = parts[0];
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        uint folded = h.x ^ ((h.y << 7) | (h.y >> 25)) ^ ((h.z << 13) | (h.z >> 19)) ^ ((h.w << 21) | (h.w >> 11));
         differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.

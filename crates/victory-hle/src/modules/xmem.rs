@@ -1620,7 +1620,30 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             return true;
         }
     }
-    let _changing = victory_gpu::title_memory_remapping();
+    // Lock only the mapping shard(s) covering the pages in `ops` (and any
+    // larger view that `unmap` may split/remove) instead of all shards
+    // globally, so concurrent texture readbacks / memory reads elsewhere do
+    // not deadlock in a 30+ ms convoy with streaming scatter remaps.
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for op in &ops {
+        lo = lo.min(op.at);
+        hi = hi.max(op.at.saturating_add(PAGE));
+        if let Some((base, size)) = physical
+            .views
+            .range(..=op.at)
+            .next_back()
+            .filter(|(base, view)| op.at < **base + view.0)
+            .map(|(base, view)| (*base, view.0))
+        {
+            lo = lo.min(base);
+            hi = hi.max(base.saturating_add(size));
+        }
+    }
+    let _changing = if lo < hi {
+        victory_gpu::title_memory_remapping_range(lo, hi.saturating_sub(lo).max(1))
+    } else {
+        victory_gpu::title_memory_remapping()
+    };
     for op in &mut ops {
         let there = physical
             .views

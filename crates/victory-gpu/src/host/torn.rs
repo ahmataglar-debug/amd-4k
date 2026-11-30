@@ -205,16 +205,23 @@ pub(super) fn hash(bytes: &[u8]) -> u32 {
     hash_plain(bytes)
 }
 
-const MUL: [u32; 4] = [0x0100_0193, 0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D];
+const WEYL: [u32; 4] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2F];
 const SEED: [u32; 4] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2F];
 
+#[inline]
 fn step(h: &mut [u32; 4], with: [u32; 4]) {
-    let x: [u32; 4] = std::array::from_fn(|i| (h[i] ^ with[i]).wrapping_mul(MUL[i]));
-    *h = std::array::from_fn(|i| x[(i + 1) % 4] ^ (x[i] >> 15));
+    let mut x: [u32; 4] = std::array::from_fn(|i| (h[i] ^ with[i]).wrapping_add(WEYL[i]));
+    for v in &mut x {
+        *v ^= *v << 13;
+        *v ^= *v >> 17;
+        *v ^= *v << 5;
+    }
+    let prev = *h;
+    *h = std::array::from_fn(|i| x[(i + 1) % 4].wrapping_add(prev[i] >> 11));
 }
 
 /// The 64 threads' hashes as one via 6-step parallel tree reduction (matching
-/// `CARD_COMPARE`), folded to 31 bits.
+/// `CARD_COMPARE`), folded to 31 bits without 32-bit multiplies.
 fn finish(parts: &[[u32; 4]; 64]) -> u32 {
     let mut tmp = *parts;
     let mut s = 32usize;
@@ -226,7 +233,7 @@ fn finish(parts: &[[u32; 4]; 64]) -> u32 {
         s >>= 1;
     }
     let h = tmp[0];
-    let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
+    let f = h[0] ^ h[1].rotate_left(7) ^ h[2].rotate_left(13) ^ h[3].rotate_left(21);
     f & 0x7FFF_FFFF
 }
 
@@ -256,8 +263,9 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
     let mut parts = seeds();
     let rows = bytes.chunks_exact(1024);
     let rest = rows.remainder();
-    let mul = _mm256_setr_epi32(
-        MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32, MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
+    let weyl = _mm256_setr_epi32(
+        WEYL[0] as i32, WEYL[1] as i32, WEYL[2] as i32, WEYL[3] as i32,
+        WEYL[0] as i32, WEYL[1] as i32, WEYL[2] as i32, WEYL[3] as i32,
     );
     let state = parts.as_mut_ptr().cast::<__m256i>();
     for row in rows {
@@ -266,11 +274,14 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
             // SAFETY: two threads' hashes of 16 bytes each, and their 32 of
             // the row's 1,024 bytes.
             unsafe {
-                let h = _mm256_xor_si256(_mm256_loadu_si256(state.add(k)), _mm256_loadu_si256(from.add(k)));
-                let x = _mm256_mullo_epi32(h, mul);
+                let prev = _mm256_loadu_si256(state.add(k));
+                let mut x = _mm256_add_epi32(_mm256_xor_si256(prev, _mm256_loadu_si256(from.add(k))), weyl);
+                x = _mm256_xor_si256(x, _mm256_slli_epi32::<13>(x));
+                x = _mm256_xor_si256(x, _mm256_srli_epi32::<17>(x));
+                x = _mm256_xor_si256(x, _mm256_slli_epi32::<5>(x));
                 // y, z, w, x of each.
                 let turned = _mm256_shuffle_epi32::<0b00_11_10_01>(x);
-                _mm256_storeu_si256(state.add(k), _mm256_xor_si256(turned, _mm256_srli_epi32::<15>(x)));
+                _mm256_storeu_si256(state.add(k), _mm256_add_epi32(turned, _mm256_srli_epi32::<11>(prev)));
             }
         }
     }

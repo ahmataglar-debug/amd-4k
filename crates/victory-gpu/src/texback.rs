@@ -367,16 +367,26 @@ fn stale() {
 fn write(landing: &Landing) {
     use crate::land::{count, spent, stat};
     static COPIED: AtomicU64 = AtomicU64::new(0);
+    if !landing.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return;
+    }
+    let (at, end) = (landing.ticket.at, landing.ticket.end);
+    let size = end.saturating_sub(at);
+    if size == 0 {
+        return;
+    }
     let asked = std::time::Instant::now();
-    let _mapping = crate::watch::title_memory_reading();
+    // Lock only the mapping shard(s) covering `[at, end)` rather than all
+    // shards globally so unrelated `XMemMapPhysicalPagesScatter` streaming
+    // remaps and texture readbacks do not stall each other (33 ms/frame convoy).
+    let _mapping = crate::watch::title_memory_reading_range(at, size);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
         stale();
         return;
     }
-    let (at, end) = (landing.ticket.at, landing.ticket.end);
-    let size = end - at;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
