@@ -3352,6 +3352,8 @@ impl HostHeap {
                 let cur_tex_epoch = TEXTURE_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
                 if made.tex_epoch != cur_tex_epoch {
                     batch.flush();
+                    // (Its slot holds another descriptor from here on.)
+                    views.generation = next_views_generation();
                     let kept = make_twinned(&made.view, slot_of(made.at), Some(slot_of(made.at + 1)))?;
                     made.kept = kept;
                     made.tex_epoch = cur_tex_epoch;
@@ -3370,6 +3372,7 @@ impl HostHeap {
                 // back to uncached `make_at` for the rest of the 16-frame window.
                 batch.flush();
                 views.frame = frame;
+                views.generation = next_views_generation();
                 views.index.clear();
                 views.entries.clear();
             }
@@ -3473,6 +3476,33 @@ impl HostHeap {
             }
         };
         Some((step, mirror_after))
+    }
+
+    /// Makes slot `index` (a dynamic one) what `slot` of a table template
+    /// holds, as [`HostHeap::make_listed_step_in`] makes it from the cache
+    /// (`batch` copies the descriptor and its raw twin; flushed by the
+    /// caller while the cache's generation is the template's), or a null
+    /// view. The resource it shows is held on `list`.
+    pub(crate) fn make_from_template(
+        &self,
+        list: &crate::host::HostList,
+        batch: &mut DescriptorCopyBatch,
+        index: u32,
+        slot: &TemplateSlot,
+    ) {
+        let Some((from, twin, kept)) = &slot.from else {
+            self.make_null_for(list, index);
+            return;
+        };
+        batch.push(self, index, *from);
+        match twin {
+            Some(raw) if self.twins.get(index as usize).is_some() => {
+                batch.push(self, self.raw + index, *raw);
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => self.clear_twin(index),
+        }
+        self.dynamic_keep(list, index, kept.as_ref());
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -7320,6 +7350,12 @@ struct ListView {
 pub(crate) struct ListViews {
     frame: u64,
     buffers_gen: u64,
+    /// Another number ([`next_views_generation`], unique in the process)
+    /// each time a slot of the cache may come to hold another descriptor
+    /// than it did: made, reset, filled up and cleared, an entry remade in
+    /// place. What `crate::draw::TemplateTable` keeps of it is valid while
+    /// this stays.
+    generation: u64,
     heap_id: u64,
     _heap: ID3D12DescriptorHeap,
     step: usize,
@@ -7351,6 +7387,7 @@ impl ListViews {
             Some(ListViews {
                 frame: u64::MAX,
                 buffers_gen: u64::MAX,
+                generation: next_views_generation(),
                 heap_id: 0,
                 _heap: heap,
                 step,
@@ -7372,9 +7409,32 @@ impl ListViews {
     pub(crate) fn reset(&mut self, heap_id: u64, frame: u64, buffers_gen: u64) {
         self.frame = frame;
         self.buffers_gen = buffers_gen;
+        self.generation = next_views_generation();
         self.heap_id = heap_id;
         self.index.clear();
         self.entries.clear();
+    }
+
+    /// See [`ListViews::generation`]'s field.
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Slot `k` of a table, made from the record `words` by this cache
+    /// ([`HostHeap::make_listed_step_in`] returned it): where its descriptor
+    /// and raw twin lie, for `crate::draw::TemplateTable`.
+    pub(crate) fn template_slot(&self, k: u32, words: [u32; 3]) -> Option<TemplateSlot> {
+        let &idx = self.index.get(&words)?;
+        let made = &self.entries[idx as usize];
+        let slot_of = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + i as usize * self.step,
+        };
+        let twin = if made.twin { Some(slot_of(made.at + 1)) } else { None };
+        Some(TemplateSlot {
+            k,
+            from: Some((slot_of(made.at), twin, made.kept.clone())),
+        })
     }
 
     #[inline]
@@ -7389,6 +7449,33 @@ impl ListViews {
             self.entries[idx as usize].listed.ready = ready;
         }
     }
+}
+
+/// The numbers of [`ListViews`]' generations, over all threads.
+fn next_views_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A slot of a table as a thread's [`ListViews`] made it, kept by
+/// `crate::draw::TemplateTable`: its place `k` in the table, and where its
+/// descriptor and raw twin lie in the cache, and the resource it shows
+/// (kept alive while this is); `from` none: a null view.
+pub(crate) struct TemplateSlot {
+    pub(crate) k: u32,
+    from: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>, Kept)>,
+}
+
+impl TemplateSlot {
+    /// Slot `k` holds a null view.
+    pub(crate) fn null(k: u32) -> Self {
+        TemplateSlot { k, from: None }
+    }
+}
+
+/// [`TEXTURE_VIEW_EPOCH`] now.
+pub(crate) fn texture_view_epoch() -> u64 {
+    TEXTURE_VIEW_EPOCH.load(Ordering::Acquire)
 }
 
 thread_local! {

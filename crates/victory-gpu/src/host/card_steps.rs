@@ -10,7 +10,9 @@ use crate::shadow::Shadow;
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
-/// submission that depend on them. Only with the relay's second stage
+/// submission that depend on them, and the fills of upload memory made
+/// card-writable for it ([`HostList::upload`], and root constant buffers'
+/// [`HostList::fill_scratch`]). Only with the relay's second stage
 /// (`relay_exact`).
 ///
 /// Why: eleven dispatches a frame (the skinning passes, in two early
@@ -121,8 +123,11 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write (a shared one, never upload memory),
+    /// filled from the offset given: its beginning for
+    /// [`HostList::defer_fill_buffer`], a place of the list's card-writable
+    /// scratch for a root constant buffer ([`HostList::fill_scratch`]).
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -541,8 +546,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer, and the offset in it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -782,7 +787,7 @@ impl Host {
                 }
                 _ => match fill_to(runs, steps[i]) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
                 },
             };
@@ -838,7 +843,7 @@ impl Host {
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
@@ -905,7 +910,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -1234,6 +1239,45 @@ mod tests {
         POOL.lock().unwrap().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
+    }
+
+    /// Fills of root constant buffers ([`HostList::fill_scratch`] in stage
+    /// 2) are carved out of card-writable memory, 256 bytes apart, and a
+    /// level of [`record`] puts the bytes at the offset of each: so a fill
+    /// behind flights is taken instead of refused.
+    #[test]
+    fn fills_into_card_writable_scratch_land_at_their_offset() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let list = host.new_list().unwrap();
+        let (a, a_at, a_data) = list.card_fill_at(host, 100).unwrap();
+        let (b, b_at, b_data) = list.card_fill_at(host, 300).unwrap();
+        let (c, c_at, _) = list.card_fill_at(host, 64 << 10).unwrap();
+        assert_eq!((a_at, b_at), (0, 256));
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert_eq!(b_data as usize - a_data as usize, 256);
+        // What is left of the piece is too small: another one.
+        assert_eq!(c_at, 0);
+        assert_ne!(c.as_raw(), a.as_raw());
+        assert!(list.deferred().uploads.iter().all(|e| e.shared));
+        let (src, src_data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: a mapping of 64 KiB.
+        let src_bytes = unsafe { std::slice::from_raw_parts_mut(src_data, 1 << 16) };
+        for (i, x) in src_bytes.iter_mut().enumerate() {
+            *x = (i * 7 + i / 256) as u8;
+        }
+        let own = host.own_list().unwrap();
+        record(true, &own.list.list, &own.between, &[(&src, 1000, 0, 400)], &[(&a, a_at, 0, 100), (&b, b_at, 100, 300)]);
+        own.list.close();
+        host.execute(&[&own.list]);
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: inside the pieces' mappings, which the card has written.
+        let (got_a, got_b) = unsafe { (std::slice::from_raw_parts(a_data, 100), std::slice::from_raw_parts(b_data, 300)) };
+        assert_eq!(got_a, &src_bytes[1000..1100]);
+        assert_eq!(got_b, &src_bytes[1100..1400]);
+        POOL.lock().unwrap().push(own);
+        list.close();
     }
 
     /// The whole way, in a process of its own with the relay on:

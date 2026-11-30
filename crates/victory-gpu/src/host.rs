@@ -1795,6 +1795,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// As `epoch`, for what a draw's texture reads alone depend on
+    /// ([`HostList::tex_epoch`]): not moved by title memory written in the
+    /// list ([`HostList::changed_title_memory`]).
+    tex_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic generation bumped on `HostList::reset` so thread-local `KEEP_TLS`
     /// can skip `self.deferred()` mutex + `kept_seen` hash inserts lock-free.
     keep_gen: std::sync::atomic::AtomicU64,
@@ -3313,6 +3317,11 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`card_steps`] stage 2: the card-writable upload memory (also
+    /// held in `uploads`) that [`HostList::fill_scratch`] carves its fills
+    /// from, so the card can bring them behind flights: the buffer, its CPU
+    /// address, the bytes used and its size.
+    card_fill: Option<(ID3D12Resource, usize, u64, u64)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Last GPU source copied into each aliased host texture in this list.
@@ -3402,6 +3411,9 @@ impl Deferred {
         self.last_refreshed_cursor = 0;
         self.gpu_written.clear();
         self.filled.clear();
+        // (Before `give_uploads`: its buffer is held there too, and only
+        // buffers nothing else references go back to the pool.)
+        self.card_fill = None;
         self.textures.clear();
         self.texture_aliases.clear();
         self.detiles.clear();
@@ -3428,6 +3440,7 @@ impl Drop for Deferred {
         if !plane_uploads.is_empty() {
             retire(plane_uploads);
         }
+        self.card_fill = None;
         let uploads = std::mem::take(&mut self.uploads);
         if !uploads.is_empty() {
             retire(uploads);
@@ -4914,6 +4927,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::port::log(frames);
     crate::draw::in_place_indirect_line(frames);
+    crate::draw::template_line(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
@@ -5485,6 +5499,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                tex_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 keep_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refresh_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
                 plane_clobbered: std::sync::atomic::AtomicBool::new(false),
@@ -8369,12 +8384,35 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
+        let epoch = next_epoch();
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.tex_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// Title memory is written in this list (a title buffer copy, a step of
+    /// ours that may write it, a copy at its place): what was refreshed
+    /// before is not up to date any more, so buffer reads are made again
+    /// ([`HostList::epoch`] moves). Texture reads are not: a list brings a
+    /// texture up to date once whatever is written after
+    /// (`crate::texture::upload_from`), and their states, twins and alias
+    /// copies change through [`HostList::changed_something`] alone, so
+    /// [`HostList::tex_epoch`] stays.
+    pub(crate) fn changed_title_memory(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The epoch of what texture reads depend on alone: their states, twins
+    /// and alias copies. For tables that read nothing else
+    /// (`crate::draw::State::tables`, which notes which of the two a value
+    /// it keeps is of). Numbered from the same counter as
+    /// [`HostList::epoch`]: no two lists share a value either.
+    pub(crate) fn tex_epoch(&self) -> u64 {
+        self.tex_epoch.load(Ordering::Relaxed)
     }
 
     /// Returns true once if a mid-list `pass_plane` clobbered graphics state
@@ -9044,7 +9082,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
         self.refresh_gen.fetch_add(1, Ordering::Release);
-        self.changed_something();
+        self.changed_title_memory();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -9064,10 +9102,58 @@ impl HostList {
         if known.is_some() {
             return known;
         }
+        // With [`card_steps`] stage 2 the fill goes into memory the card can
+        // write, so that behind flights that may write its source (the
+        // title's ring of constants lies in a heap skinning passes declare
+        // written whole) the card brings it in order instead of the
+        // submission settling every flight first: in plain upload memory
+        // the step could never be taken (`a fill of memory the card cannot
+        // be given the bytes of`), 0.3-0.5 settles of 4-13 ms a frame.
+        if card_steps::stage() > 1
+            && let Some(host) = host()
+            && let Some((buffer, offset, to)) = self.card_fill_at(host, len)
+        {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+            let mut deferred = self.deferred();
+            deferred.copies.push(Step::Fill(
+                to as usize,
+                src as usize,
+                len as usize,
+                Some(card_steps::FillTo::Buffer(buffer, offset)),
+            ));
+            deferred.filled.insert(key, gpu);
+            return Some(gpu);
+        }
         let (gpu, to) = self.scratch(len)?;
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
         Some(gpu)
+    }
+
+    /// `len` bytes (256-byte aligned) of card-writable upload memory held
+    /// until the list is reset, for [`HostList::fill_scratch`]: the buffer,
+    /// the offset in it and the CPU pointer. Carved out of 64 KiB pieces
+    /// (a root constant buffer is at most that) from [`UPLOAD_POOL`].
+    fn card_fill_at(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        const PIECE: u64 = 64 << 10;
+        let len = len.max(1).next_multiple_of(256);
+        {
+            let mut deferred = self.deferred();
+            if let Some((buffer, data, used, size)) = &mut deferred.card_fill
+                && *used + len <= *size
+            {
+                let at = *used;
+                *used += len;
+                return Some((buffer.clone(), at, (*data + at as usize) as *mut u8));
+            }
+        }
+        let size = len.max(PIECE).next_power_of_two();
+        // Always the shared kind, whatever the stage is by the time the
+        // list is submitted: the step names it as card-writable.
+        let (buffer, data) = self.upload_as(host, size, true)?;
+        self.deferred().card_fill = Some((buffer.clone(), data as usize, len, size));
+        Some((buffer, 0, data))
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
@@ -9081,8 +9167,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let mut deferred = self.deferred();
+        // Only a buffer [`HostList::upload`] made of the shared kind: the
+        // stage may have changed since (`livecfg`), and the card cannot
+        // write upload memory.
+        let shared = deferred
+            .uploads
+            .iter()
+            .rev()
+            .find(|e| e.buffer.as_raw() == buffer.as_raw())
+            .is_some_and(|e| e.shared);
+        let to = (shared && card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), 0));
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -9201,7 +9297,11 @@ impl HostList {
         // With [`card_steps`] the card may be the one that fills it. The buffer
         // is private to this unsubmitted command list, so WDDM guarantees
         // residency before the list executes (`shared_upload_buffer`).
-        let shared = card_steps::stage() > 1;
+        self.upload_as(host, size, card_steps::stage() > 1)
+    }
+
+    /// [`HostList::upload`], of the card-writable kind if `shared`.
+    fn upload_as(&self, host: &Host, size: u64, shared: bool) -> Option<(ID3D12Resource, *mut u8)> {
         let alloc_size = if size <= UPLOAD_POOL_MAX_ITEM {
             size.max(4096).next_power_of_two()
         } else {
@@ -9614,7 +9714,7 @@ impl HostList {
         deferred.title_written();
         self.refresh_gen.fetch_add(1, Ordering::Release);
         drop(deferred);
-        self.changed_something();
+        self.changed_title_memory();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

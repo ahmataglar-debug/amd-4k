@@ -1394,7 +1394,7 @@ const TLS_WORDS_BUCKETS: usize = 512;
 /// every thread's cache at once through `FORGET_GEN`, and every view of a
 /// resource object written by the title took the `VIEWS` read lock.
 /// `VICTORY_DESC_TEMPLATE=0`: as before.
-fn desc_template() -> bool {
+pub(crate) fn desc_template() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DESC_TEMPLATE").is_none_or(|v| v != "0"))
 }

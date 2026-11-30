@@ -294,7 +294,8 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
-        self.changed_something();
+        // (Buffers' host copies alone: no texture's state changed.)
+        self.changed_title_memory();
         true
     }
 

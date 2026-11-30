@@ -22,7 +22,7 @@ echo   In-game: F8 / Middle Click = Mouse Camera   ^|   F1 = Settings Menu
 echo ==========================================================================
 echo.
 echo   1. DAILY PLAY (RECOMMENDED - 12GB VRAM Safe + THIN=1 Async Recording + Quiet Log)
-echo      (Smoothest mode: THIN=1/5t, ENHANCED_BARRIERS=0, PC Mouse/KB, RUST_LOG=warn)
+echo      (Smoothest mode: THIN=1/4t, ENHANCED_BARRIERS=0, PC Mouse/KB, RUST_LOG=warn)
 echo.
 echo   2. DIAGNOSTIC PLAY: Mode 1 + Detailed FPS / Stutter Telemetry Log
 echo      (Run once after updating victory.exe to capture FPS/stutter metrics)

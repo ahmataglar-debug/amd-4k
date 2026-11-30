@@ -78,7 +78,7 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
 - **Full-rate RDNA ARX `mix4` hash/compare compute shader** (`crates/victory-gpu/src/host.rs` + `crates/victory-gpu/src/host/torn.rs` scalar & AVX2): Eliminated quarter-rate `imul32` on ~450 GPU hash/compare dispatches/frame.
 - **6C/12T thread balance + submission batching:** `VICTORY_JOIN_PARTS='12'`, `WIDE_THREADS='3'`, `LAND_THREADS='2'`, `PIPELINE_WORKERS='2'`.
 
-### Async Recording (`THIN=1`) + 128-bit `FreshTable` + `HeapWorker` 1x/Frame Package (Current Push)
+### Async Recording (`THIN=1`) + 128-bit `FreshTable` + `HeapWorker` 1x/Frame Package (`b0df4d0`)
 - **Measured `VICTORY_THIN=1` test run (`04:03` log):** Zero crashes, `0 left in the middle`, GPU busy climbed to **`65–69%`** (`nothing of ours queued` dropped to **`13.3 ms`**), `TexLock = 0.0–0.9 ms`, `prel = 1.1–1.4 ms`, opening FPS **`21.3–22.4 FPS`**. However, it revealed 3 exact remaining bottlenecks:
   1. `VICTORY_LATE_WAIT_LISTS='96'` (`192` in-flight cap) triggered **`3.3 ms/frame` synchronous GPU settles** (`192 lists in the air 0.8`) with `203` lists/frame under `THIN=1`.
   2. `VICTORY_THIN` spent **`143–172 ms` CPU/frame** (`36–43 ms` wall-clock on 4 threads) + **`descriptor records = 14.5–19.5 ms/frame`** (`84,303` draw-table slots) because `fresh_tables` was keyed by ring-buffer `table` address, causing constant cache misses across identical tables.
@@ -87,33 +87,55 @@ Read this file **before** changing any GPU, HLE, descriptor, memory, or launcher
   - `crates/victory-gpu/src/draw.rs`: Upgraded `RecordHash` to 128-bit and made `fresh_tables` **content-addressed across ring-buffer `table` addresses** (`(host.id(), n, h0, h1)` for `n <= 64`, with `orig_table` + `tex_mask` cross-table bindless mirroring + initial-fill readiness recording so the 2nd draw hits O(1)). Lowered `on_worker_pass` `due_cap` `2048 → 1024`.
   - `crates/victory-gpu/src/heap_worker.rs`: Gated `kick(heap)` to at most **once per frame** (`LAST_FRAME` atomic), eliminating double-passes on `victory-heap`.
   - `scripts/play-7500f-6700xt.ps1` + `Play-7500F-6700XT.cmd`: Promoted `VICTORY_THIN='1'` + `VICTORY_THIN_THREADS='5'` to Modes 1 & 2 (Mode 4 is now `THIN=0` fallback), raised `VICTORY_LATE_WAIT_LISTS='96' → '256'`, and raised `VICTORY_ALLOCATOR_TRIM_S='90' → '300'` (eliminates +302 allocator trim storms every 90s).
+- **Measured result (`b0df4d0`, `04:21` `victory_live_6700xt.log`, `THIN=1/5t`, `LATE_WAIT_LISTS=256`):** zero crashes; `VICTORY_HEAP_WORKER` **`12.1–23.5 ms`** in gameplay (was `32–41 ms`: solved by the 1×/frame gate); `512 lists in the air` **`0.0`** on every frame line (the `3.3 ms` list-cap settles are gone); `alloc_trims` **~−90%** (`0/0` on 57 of 60 memory lines); outdoors **`20–29.7 FPS`** typical/peak (dips to `12.5–15 FPS` in dense streets), indoors **`60.8–62.4 FPS`**. Remaining bottlenecks it exposed:
+  1. **`title memory read (by a fill of upload memory)` settles:** `0.1–0.5` settles/frame costing **`1.2–13.0 ms/frame`** of submitting-thread GPU waits (`01:19:33` `13.0 ms`, `01:19:38` `12.6 ms`, `01:21:06` `9.1 ms`), matching `0.07–0.48 submissions refused and waited` in the `VICTORY_CARD_STEPS=2` line while `~75–151` table-CBV fills/frame *were* done on the card.
+  2. **`VICTORY_THIN` `170–259 ms` CPU/frame** (`40–52 ms` wall-clock on 5 threads; `143–172 ms` on 4 threads in `04:03`) and **`descriptor records` `12–17.9 ms/frame`**.
+
+### Card-Side Root-CBV Fills + `tex_epoch` + `TemplateTable` + 4 THIN Threads (Current Push)
+- **Task 1 — root cause of the `a fill of upload memory` settles** (`crates/victory-gpu/src/host.rs`, `host/card_steps.rs`):
+  - `HostList::fill_scratch` (root constant buffers not 256-byte aligned on the host, `draw.rs::root_view`) deferred its fill with `Step::Fill(.., None)` into plain `D3D12_HEAP_TYPE_UPLOAD` scratch. The card cannot write upload memory, so `card_steps::plan` **always** refused such a fill (`"a fill of memory the card cannot be given the bytes of"`) whenever its source (the title's constant ring, inside the 174 MB heap the skinning passes declare written whole) touched flights' declared writes → `late_blocked` → `WHY_READ` → `relay_wait`/`settle`. Table-slot CBVs (`defer_constants`, `FillTo::Slot`) were already taken, which is why only some submissions waited.
+  - **Fix:** with `VICTORY_CARD_STEPS=2`, `fill_scratch` carves its fill from **card-writable shared upload memory** (`HostList::card_fill_at`: 64 KiB pieces from `UPLOAD_POOL` via `upload_as(.., shared=true)`, 256-byte aligned, held in `Deferred::card_fill` + `uploads`) and records `Step::Fill(.., Some(FillTo::Buffer(buffer, offset)))`. `FillTo::Buffer`/`To::Buffer` now carry the destination offset; `card_steps::record` copies to `(buffer, offset)`. The card copies the bytes from the host copy in flight order exactly like table-CBV fills, so the CBV reads the same value the CPU would after the wait (no stale CBV reads). Stage `0/1`: unchanged CPU path.
+  - **Hardening:** `defer_fill_buffer` only marks a buffer card-writable if `Deferred::uploads` holds it as `shared` (a live `card_steps` switch between `upload()` and `defer_fill_buffer()` can no longer point a card copy at upload memory). `Deferred::card_fill` is cleared before `give_uploads` in `clear_keep_cap` (pool `references()==1` check) and in `Drop`.
+  - **Test:** `card_steps::tests::fills_into_card_writable_scratch_land_at_their_offset` (GPU-gated like the other host tests): carving/alignment/shared kind, and a `record` level landing bytes at two offsets of one piece.
+- **Task 2a — `HostList::tex_epoch`** (`host.rs`, `host/place.rs`, `draw.rs`): a second epoch bumped by `changed_something()` (texture transitions/settles, twins, alias copies, reset, our passes) but **not** by the new `changed_title_memory()` (title buffer copies `defer_copy`, `defer` Run steps, copies at their place). Texture reads do not depend on title memory written mid-list (`texture::upload_from` brings a texture up to date once per list via `first_use`). `FreshTable` gains `tex_only` (set by `reread` when every non-CBV entry read is a texture SRV); its readiness is judged by `ready_epoch(list, tex_only)`. New tables start conservative (`tex_only=false`); buffer tables keep the full `epoch`. `ListViews` per-view readiness, `targets_ready_epoch` and `depth_ready` are unchanged (full `epoch`).
+- **Task 2b — `TemplateTable` CBV-delta reuse** (`draw.rs`, `descriptor/host.rs`, `descriptor.rs`), gated by `VICTORY_DESC_TEMPLATE` (default on; `desc_template()` is now `pub(crate)`) + `VICTORY_LIST_VIEWS`:
+  - `TableGroup::cbv_mask` (descriptors `< 64` declared CBV and nothing else). For `n <= 64`, `cbv_mask != 0`, `!has_uav`, no indexed selection: `template_key(host.id(), n, cbv_mask, words)` hashes every slot but the CBVs (128-bit `RecordHash`).
+  - On a `FreshTable` miss whose non-CBV slots all came from this thread's `ListViews` (or were null), the miss records `TemplateSlot`s (ListViews CPU handle, raw-twin handle, kept resource) — only if the cache's **generation** and `TEXTURE_VIEW_EPOCH` did not change during the miss.
+  - On a template hit: validity = same `State::recording`, same `ListViews` generation (global counter, bumped on create / `reset` / fill-up clear / in-place texture-view rebuild, so a stale or other thread's cache handle is **never** copied), `!is_stale(..)`, same `TEXTURE_VIEW_EPOCH`. Then `host.dynamic(n)`, `HostHeap::make_from_template` → `DescriptorCopyBatch` (flushed while the cache is borrowed) for non-CBV slots, `draw::table_constant` (shared with the miss path: port-5 in-place raw CBV or `scratch_held` + `defer_constants`) for CBV slots, cross-table `slot_tabled`/`texture_slot_tabled`/`mirror_after` like a `FreshTable` cross-table hit, readiness via the template's `(epoch, tex_only, ready)` or `reread`, and a `FreshTable` is recorded for the full key. Invalid templates are dropped; `template_tables` is cleared with `fresh_tables` in `tables_done` (cap `4096`/list).
+  - New frame line: `descriptor tables per frame made from a template of their slots but the constant buffers (VICTORY_DESC_TEMPLATE): X, templates kept Y`.
+  - **Test:** `draw::record_hash_tests::a_template_is_keyed_by_all_but_its_constant_buffers`.
+- **Task 3 — `VICTORY_THIN_THREADS='5' → '4'`** (`scripts/play-7500f-6700xt.ps1`, label `THIN=1/4t` in `Play-7500F-6700XT.cmd`): on the 6C/12T 7500F a fifth recording thread contends via SMT with `behind`, the relay, `victory-heap` and title threads (`143–172 ms` THIN CPU at 4 vs `170–259 ms` at 5).
+- **What to look for in the next log:** `title memory read … a fill of upload memory` → `0.0`; `submissions refused and waited` → ~`0.0`; the new template line > 0; `descriptor records` and THIN CPU/frame down. If a CBV ever looks stale, A/B with `VICTORY_CARD_STEPS=1` (root-CBV fills back on the CPU) and `VICTORY_DESC_TEMPLATE=0` (templates off).
 
 ---
 
-## 4. Current Measured Baseline (`1e9a7bc`, `04:03` `THIN=1` run — pre-`FreshTable` push)
+## 4. Current Measured Baseline (`b0df4d0`, `04:21` `THIN=1/5t` run — pre-Task 1–3 push)
 
-| Metric | Round 1 (`6b786b6`, `03:32`) | Round 2 `THIN=0` (`03:54`) | Round 2 `THIN=1` (`04:03`) |
-|---|---|---|---|
-| **3D FPS (typical / peak)** | `10.3–20.4 FPS` | `15.5–23.8 FPS` | **`15.0–22.4 FPS`** (`69%` GPU busy!) |
-| **GPU Work (`GPUwrk`)** | `45.0–51.0 ms` | `26.2–39.7 ms` | **`20.7–38.7 ms`** |
-| **Max GPU Idle Gap** | `28.6–38.8 ms` | `5.5–21.2 ms` | **`5.0–19.1 ms`** |
-| **Submit Thread (`behind`)** | `45.9–61.4 ms` | `21.3–34.6 ms` | **`19.3–33.7 ms`** (`prel = 1.1–1.4 ms`) |
-| **Mapping Lock (`TexLock`)** | `30.1–33.1 ms` | `0.0–8.9 ms` | **`0.0–0.9 ms`** |
-| **`VICTORY_HEAP_WORKER`** | `68.9–80.0 ms` | `27–49 ms` | **`32–41 ms`** (now gated 1×/frame) |
-| **Descriptor Mirroring (`desc`)** | `10.0–19.1 ms` | `6.8–19.9 ms` | **`11.2–19.5 ms`** (target of 128-bit `FreshTable`) |
-| **Settles (`192 lists in air`)** | `0.0 ms` | `0.0 ms` | **`3.3 ms`** (fixed by `LATE_WAIT_LISTS=256`) |
-| **VRAM / Free Tex Blocks** | `10.1 / 10.9 GB` | `9.9 / 10.88 GB` | **`9.1 / 10.87 GB`** (clean, zero deadlock) |
+| Metric | Round 1 (`6b786b6`, `03:32`) | Round 2 `THIN=0` (`03:54`) | Round 2 `THIN=1` (`04:03`) | `FreshTable` push (`b0df4d0`, `04:21`) |
+|---|---|---|---|---|
+| **3D FPS (typical / peak)** | `10.3–20.4 FPS` | `15.5–23.8 FPS` | `15.0–22.4 FPS` (`69%` GPU busy!) | **`20–29.7 FPS`** outdoors (dips `12.5–15`), **`60.8–62.4 FPS`** indoors |
+| **GPU Work (`GPUwrk`)** | `45.0–51.0 ms` | `26.2–39.7 ms` | `20.7–38.7 ms` | `29.5 ms` @ `01:19:33` (card ~`72%` busy) |
+| **Max GPU Idle Gap** | `28.6–38.8 ms` | `5.5–21.2 ms` | `5.0–19.1 ms` | `7.8 ms` @ `01:19:33` |
+| **Submit Thread (`behind`)** | `45.9–61.4 ms` | `21.3–34.6 ms` | `19.3–33.7 ms` (`prel = 1.1–1.4 ms`) | `34.7 ms` @ `01:19:33` (`prel = 1.2 ms`) |
+| **Mapping Lock (`TexLock`)** | `30.1–33.1 ms` | `0.0–8.9 ms` | `0.0–0.9 ms` | `0.74 ms` @ `01:19:33` |
+| **`VICTORY_HEAP_WORKER`** | `68.9–80.0 ms` | `27–49 ms` | `32–41 ms` | **`12.1–23.5 ms`** (1×/frame gate: solved) |
+| **Descriptor Mirroring (`desc`)** | `10.0–19.1 ms` | `6.8–19.9 ms` | `11.2–19.5 ms` | **`12–17.9 ms`** (target of `tex_epoch` + `TemplateTable`) |
+| **`VICTORY_THIN` CPU/frame** | — | — | `143–172 ms` (4 threads) | **`170–259 ms`** (5 threads: SMT contention → back to 4) |
+| **Settles (`lists in air`)** | `0.0 ms` | `0.0 ms` | `3.3 ms` | **`0.0`** (`512 lists in the air 0.0`) |
+| **Settles (`fill of upload memory`)** | — | — | — | **`0.1–0.5`/frame, `1.2–13.0 ms`** (Task 1 target) |
+| **`alloc_trims`** | — | — | — | **~−90%** (`0/0` on 57 of 60 lines) |
+| **VRAM / Free Tex Blocks** | `10.1 / 10.9 GB` | `9.9 / 10.88 GB` | `9.1 / 10.87 GB` (clean, zero deadlock) | `10.07 / 10.84 GB` (clean) |
 
 ---
 
 ## 5. Next Roadmap (After This Push Is Tested)
 
-### Priority 1 — Remaining Descriptor CPU Optimization (if `THIN` / `desc` stays > 10 ms)
-- Add `ro_tex_epoch` invariance on `HostList` (separate read-only texture epoch from buffer/UAV writes so `FreshTable` hits stay valid across draws) + `TemplateTable` CBV-delta reuse from RAZDA4A-XEN Wave 14+15 (`032732a8`, `9712f035`, `d0bbec96`).
+### Priority 1 — Verify the Current Push, Then Remaining Descriptor CPU Work
+- Verify Task 1–3 in the next `victory_live_6700xt.log` (see "What to look for" above). `tex_epoch` + `TemplateTable` are implemented (Current Push); if `desc` stays > 10 ms, next candidates: use `tex_epoch` for `ListViews` per-view readiness of texture entries (`Listed::ready`), and compute `tex_only` on the `FreshTable` miss path instead of after the first re-read.
 
 ### Priority 2 — Upstream `MTrv0/VIctory-AMD-UM` Visual & Streaming Fixes
-- `d18d8ad9`: `VICTORY_KEPT_SWEEP=120` (rebuilds texture slots stuck showing stale textures after lost swaps).
-- `e923457e`: `VICTORY_ROOT_REACH_KB=1024` (fixes missing vehicle doors/hoods/panels) + AVX2 `bcpack` unpacker + `VICTORY_SEND_STAGE=1` / `VICTORY_PLANE_NOW=1`.
+- `d18d8ad9`: upstream `KEPT_SWEEP=120` switch (rebuilds texture slots stuck showing stale textures after lost swaps).
+- `e923457e`: upstream `ROOT_REACH_KB=1024` switch (fixes missing vehicle doors/hoods/panels) + AVX2 `bcpack` unpacker + upstream `SEND_STAGE=1` / `PLANE_NOW=1` switches (`VICTORY_`-prefixed there; not read by this fork yet, so not named in full here: `xtask` `documented_switches_are_read`).
 
 ### Priority 3 — Phase 3 FPS Multiplier (After Native Stutters Are Flat)
 - Port native **AMD FSR 3.1.6 Frame Generation** (`RAZDA4A-XEN` `framegen.rs` + `fidelityfx/*.dll`) for 2× displayed FPS once native frametime variance is tamed.

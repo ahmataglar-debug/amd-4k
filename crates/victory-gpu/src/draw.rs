@@ -36,6 +36,8 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
+    /// The descriptors (`k < 64`) declared constant buffers.
+    cbv_mask: u64,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -58,6 +60,7 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
+                cbv_mask: 0,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -65,6 +68,10 @@ impl TablePlan {
             })
             .collect();
         let mut direct = Vec::new();
+        // The descriptors declared as anything but a constant buffer: not
+        // made afresh for each table from a template ([`TemplateTable`]),
+        // whatever else declares them.
+        let mut other_mask = vec![0u64; groups.len()];
         for &u in used.iter().filter(|u| u.root == RootType::Table) {
             let i = slots
                 .binary_search(&u.slot)
@@ -72,6 +79,12 @@ impl TablePlan {
             let group = &mut groups[i];
             group.has_cbv |= u.kind == ResourceType::Cbv;
             group.has_uav |= u.kind == ResourceType::Uav;
+            if u.kind == ResourceType::Cbv && u.table_offset_dwords / 8 < 64 {
+                group.cbv_mask |= 1u64 << (u.table_offset_dwords / 8);
+            }
+            if u.kind != ResourceType::Cbv && u.table_offset_dwords / 8 < 64 {
+                other_mask[i] |= 1u64 << (u.table_offset_dwords / 8);
+            }
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
             direct.push((i, group.entries.len()));
             group
@@ -79,9 +92,10 @@ impl TablePlan {
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
         }
-        for group in &mut groups {
+        for (group, other) in groups.iter_mut().zip(other_mask) {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.cbv_mask &= !other;
         }
         Self { groups, direct }
     }
@@ -363,6 +377,27 @@ fn in_place_indirect(arguments: u64, kind: u32) {
     ranges.entry(arguments >> 20).or_default()[slot] += 1;
 }
 
+/// Since the last frame-rate line: fresh tables made from a [`TemplateTable`],
+/// and templates kept.
+static TEMPLATE_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most templates a list keeps ([`TemplateTable`]).
+const TEMPLATES_MOST: usize = 4096;
+
+/// For the frame-rate line: [`TEMPLATE_TABLES`].
+pub(crate) fn template_line(frames: f64) {
+    let [hits, kept] = [0, 1].map(|i| TEMPLATE_TABLES[i].swap(0, Ordering::Relaxed));
+    if hits == 0 && kept == 0 {
+        return;
+    }
+    tracing::info!(
+        "descriptor tables per frame made from a template of their slots but the constant buffers (VICTORY_DESC_TEMPLATE): {:.1}, \
+         templates kept {:.1}",
+        hits as f64 / frames,
+        kept as f64 / frames,
+    );
+}
+
 pub(crate) fn in_place_indirect_line(frames: f64) {
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
@@ -511,6 +546,11 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (host heap id, slot count, 128-bit content hash) →
     /// first dynamic slot and cross-table texture mask.
     fresh_tables: std::collections::HashMap<(u64, u32, u64, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Fresh tables' slots other than their constant buffers, by (host heap
+    /// id, slot count, 128-bit hash of those slots' records and where the
+    /// constant buffers are): [`TemplateTable`].
+    template_tables:
+        std::collections::HashMap<(u64, u32, u64, u64), TemplateTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -566,6 +606,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.template_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -4180,9 +4221,10 @@ impl State {
                     }
                 }
                 // This reader had it brought up to date, and nothing in the
-                // list changed since: nothing to do again.
+                // list changed since: nothing to do again. (Of a table of
+                // textures alone, nothing they depend on.)
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == ready_epoch(list, known.tex_only)
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -4197,28 +4239,7 @@ impl State {
                     .contains(&(table, n))
                     .then(|| heap.index(table).filter(|at| at + n <= host.count()))
                     .flatten();
-                crate::descriptor::host::with_list_views_ref(|views| {
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some(views) = views
-                            && let Some(words) = crate::descriptor::record_at(handle)
-                            && let Some(resolved) = views.buffer(words)
-                        {
-                            readable_buffer(list, u.kind, resolved);
-                            continue;
-                        }
-                        if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                            if let Some(title) = staged_title
-                                && crate::descriptor::host::is_texture_view(&view)
-                            {
-                                let k = u.table_offset_dwords / 8;
-                                host.texture_slot_tabled(title + k, true);
-                                host.mirror_after(list, title + k, handle);
-                            }
-                        }
-                    }
-                });
+                let tex_only = reread(list, host, entries, table, staged_title);
                 let mut prev_sel = u32::MAX;
                 for &k in selected.iter() {
                     if k == prev_sel {
@@ -4240,15 +4261,35 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
-                        known.ready.clear();
-                    }
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
-                    }
+                    note_ready(&mut known.epoch, &mut known.tex_only, &mut known.ready, list, tex_only, (reader, depth));
                 }
+                made.push((slot, first * 32));
+                continue;
+            }
+            // A table with constant buffers whose other slots a table made
+            // before in this recording had ([`TemplateTable`]).
+            let cbv_mask = group.cbv_mask & (u64::MAX >> (64 - n.min(64)));
+            let tkey = (cbv_mask != 0
+                && n <= 64
+                && !group.has_uav
+                && selected.is_empty()
+                && crate::descriptor::desc_template()
+                && crate::descriptor::host::list_views())
+            .then(|| template_key(host.id(), n, cbv_mask, &cached_words[..n as usize]));
+            if let Some(tkey) = tkey
+                && let Some(first) = self.from_template(
+                    list,
+                    heap,
+                    host,
+                    group,
+                    [tkey, key],
+                    table,
+                    n,
+                    reader,
+                    once,
+                    (!spans.is_empty()).then_some(&mut *staged),
+                )
+            {
                 made.push((slot, first * 32));
                 continue;
             }
@@ -4265,9 +4306,16 @@ impl State {
                     orig_table: table,
                     tex_mask: 0,
                     epoch: 0,
+                    tex_only: false,
                     ready: Vec::new(),
                 },
             );
+            let mut template_ok = tkey.is_some();
+            let mut template_slots: Vec<crate::descriptor::host::TemplateSlot> = Vec::new();
+            if template_ok {
+                template_slots.reserve(n as usize);
+            }
+            let tex_views = crate::descriptor::host::texture_view_epoch();
             let miss_depth_before = TESTED_DEPTH.get();
             TESTED_DEPTH.set((miss_depth_before.0, false));
             let mut miss_tex_mask = 0u64;
@@ -4299,7 +4347,7 @@ impl State {
             let mut sel_cur = 0usize;
             // Hoist thread-local `LIST_VIEWS` borrow + freshness check ONCE per table
             // instead of per slot `k`, eliminating per-slot TLS/RefCell and `Arc` clones.
-            crate::descriptor::host::with_list_views_mut(list_views, |mut views| {
+            let views_gen = crate::descriptor::host::with_list_views_mut(list_views, |mut views| {
                 let frame = if views.is_some() { crate::frame::current() } else { 0 };
                 if let Some(v) = views.as_deref_mut() {
                     let buffers_gen = crate::shadow::buffers_removed();
@@ -4308,6 +4356,7 @@ impl State {
                         v.reset(host.id(), frame, buffers_gen);
                     }
                 }
+                let views_at_start = views.as_deref().map(crate::descriptor::host::ListViews::generation);
                 for k in 0..n {
                     let index = first + k;
                     while desc_cur < by_desc.len() && by_desc[desc_cur].0 < k {
@@ -4369,42 +4418,26 @@ impl State {
                                     host.mirror_after(list, title + k, table + u64::from(k) * 32);
                                 }
                             }
+                            // Where the cache holds it, for a template.
+                            if template_ok && k < 64 && (cbv_mask >> k) & 1 == 0 {
+                                match v.template_slot(k, words) {
+                                    Some(cached) => template_slots.push(cached),
+                                    None => template_ok = false,
+                                }
+                            }
                             continue;
                         }
                     }
+                    // (Only what the cache made, or a null view, goes into a
+                    // template, but for its constant buffers.)
+                    let in_template = template_ok && k < 64 && (cbv_mask >> k) & 1 == 0;
                     match crate::descriptor::view(table + u64::from(k) * 32) {
                         Some(View::Constant(address, size)) => {
-                            // Renderer port 5: title memory in place is the
-                            // card's to read where it is; nothing is copied.
-                            if crate::port_cbv::in_place_on() {
-                                match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                    Some(shadow) => {
-                                        if host.constant_raw_at(
-                                            list,
-                                            index,
-                                            &shadow.buffer,
-                                            shadow.gpu(address),
-                                            shadow.offset(address),
-                                            shadow.width(),
-                                            size,
-                                        ) {
-                                            crate::port_cbv::in_place(size);
-                                            continue;
-                                        }
-                                        crate::port_cbv::copied(false);
-                                    }
-                                    None => crate::port_cbv::copied(true),
-                                }
-                            }
-                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                                host.make_null_for(list, index);
-                                continue;
-                            };
-                            let slot = (std::ptr::from_ref(heap) as usize, index);
-                            list.defer_constants(to, address as *const u8, size as usize, slot);
-                            host.constant_at_for(list, index, &buffer, gpu, size);
+                            template_ok &= !in_template;
+                            table_constant(list, heap, host, index, address, size);
                         }
                         Some(view) => {
+                            template_ok &= !in_template;
                             host.make_at_for(list, index, &view);
                             let kind = used.map(|u| u.kind).or_else(|| {
                                 is_selected.then(|| view_kind(&view)).flatten()
@@ -4431,12 +4464,16 @@ impl State {
                         }
                         None => {
                             host.make_null_for(list, index);
+                            if in_template {
+                                template_slots.push(crate::descriptor::host::TemplateSlot::null(k));
+                            }
                             if used.is_some() {
                                 once!(slot, "a table entry without a view");
                             }
                         }
                     }
                 }
+                (views_at_start, views.as_deref().map(crate::descriptor::host::ListViews::generation))
             });
             copy_batch.flush();
             let miss_depth = TESTED_DEPTH.get().1;
@@ -4448,9 +4485,178 @@ impl State {
                     known.ready.push((reader, miss_depth));
                 }
             }
+            // Its slots but the constant buffers, for the next table that
+            // differs from it in those alone: if all came from the cache (or
+            // were null), and the cache stayed as it was throughout.
+            if let Some(tkey) = tkey
+                && template_ok
+                && let (Some(views), Some(views_after)) = views_gen
+                && views == views_after
+                && tex_views == crate::descriptor::host::texture_view_epoch()
+                && self.template_tables.len() < TEMPLATES_MOST
+            {
+                self.template_tables.insert(
+                    tkey,
+                    TemplateTable {
+                        recording,
+                        views,
+                        tex_views,
+                        cbv_mask,
+                        slots: template_slots,
+                        orig_table: table,
+                        tex_mask: miss_tex_mask & !cbv_mask,
+                        epoch: if once { list.epoch() } else { 0 },
+                        tex_only: false,
+                        ready: if once { vec![(reader, miss_depth)] } else { Vec::new() },
+                    },
+                );
+                TEMPLATE_TABLES[1].fetch_add(1, Ordering::Relaxed);
+            }
             made.push((slot, first * 32));
         }
         made
+    }
+
+    /// [`TemplateTable`]: the table at `table` (`n` slots, `group`'s), made
+    /// in new dynamic slots from the template `keys[0]` of this recording
+    /// while it is valid: its slots but the constant buffers copied from
+    /// this thread's descriptor cache as they were made, the constant
+    /// buffers made afresh as for a table missed, and noted as the fresh
+    /// table `keys[1]`. The first slot; `None`: no valid template (or no
+    /// room), the table is made as any other.
+    #[allow(clippy::too_many_arguments)]
+    fn from_template(
+        &mut self,
+        list: &HostList,
+        heap: &'static crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        group: &TableGroup,
+        keys: [(u64, u32, u64, u64); 2],
+        table: u64,
+        n: u32,
+        reader: Reader,
+        once: bool,
+        staged: Option<&mut Few<(u64, u32), 8>>,
+    ) -> Option<u32> {
+        let [tkey, key] = keys;
+        let recording = self.recording;
+        let template = self.template_tables.get(&tkey)?;
+        let frame = crate::frame::current();
+        let buffers_gen = crate::shadow::buffers_removed();
+        let tex_views = crate::descriptor::host::texture_view_epoch();
+        // Valid: this recording, this thread's cache as it was (not stale
+        // either: a stale one is reset before its next use), no texture's
+        // view remade. The descriptors copied while the cache is borrowed,
+        // so nothing changes it in between.
+        // (`Err(true)`: not valid any more; `Err(false)`: no room.)
+        let made: Result<u32, bool> = crate::descriptor::host::with_list_views_ref(|views| {
+            let valid = recording != 0
+                && template.recording == recording
+                && template.tex_views == tex_views
+                && views.is_some_and(|v| !v.is_stale(host.id(), frame, buffers_gen) && v.generation() == template.views);
+            if !valid {
+                return Err(true);
+            }
+            let first = host.dynamic(n).ok_or(false)?;
+            let mut batch = crate::descriptor::host::DescriptorCopyBatch::new();
+            for s in &template.slots {
+                host.make_from_template(list, &mut batch, first + s.k, s);
+            }
+            batch.flush();
+            Ok(first)
+        });
+        let first = match made {
+            Ok(first) => first,
+            Err(invalid) => {
+                if invalid {
+                    self.template_tables.remove(&tkey);
+                }
+                return None;
+            }
+        };
+        let (cbv_mask, tex_mask, orig_table) = (template.cbv_mask, template.tex_mask, template.orig_table);
+        // (Whether this reader had the other slots brought up to date, and
+        // nothing they depend on changed in the list since.)
+        let ready = if once && template.epoch == ready_epoch(list, template.tex_only) {
+            template.ready.iter().find(|(r, _)| *r == reader).map(|&(_, depth)| (template.tex_only, depth))
+        } else {
+            None
+        };
+        self.dynamic.push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+        // The constant buffers, as for a table missed.
+        let mut bits = cbv_mask;
+        while bits != 0 {
+            let k = bits.trailing_zeros();
+            bits &= bits - 1;
+            let index = first + k;
+            match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(address, size)) => table_constant(list, heap, host, index, address, size),
+                Some(view) => {
+                    host.make_at_for(list, index, &view);
+                    if let Some(u) = group.entry(k) {
+                        readable(list, u.kind, &view);
+                    }
+                }
+                None => host.make_null_for(list, index),
+            }
+        }
+        // The title's slots, as for a fresh table found by its content.
+        let title_first = heap.index(table).filter(|at| at + n <= host.count());
+        if orig_table != table
+            && let Some(title) = title_first
+        {
+            for k in 0..n {
+                host.slot_tabled(title + k);
+            }
+            let mut bits = tex_mask;
+            while bits != 0 {
+                let k = bits.trailing_zeros();
+                bits &= bits - 1;
+                host.texture_slot_tabled(title + k, true);
+                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+            }
+        }
+        let staged_title = match staged {
+            Some(staged) => {
+                staged.push((table, n));
+                title_first
+            }
+            None => None,
+        };
+        // What the draw reads of the other slots: up to date already for
+        // this reader, or made so.
+        let (tex_only, depth) = match ready {
+            Some((tex_only, depth)) => {
+                if depth {
+                    TESTED_DEPTH.set((reader.3, true));
+                }
+                (tex_only, depth)
+            }
+            None => {
+                let before = TESTED_DEPTH.get();
+                TESTED_DEPTH.set((before.0, false));
+                let tex_only = reread(list, host, &group.entries, table, staged_title);
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((before.0, before.1 || depth));
+                if once && let Some(template) = self.template_tables.get_mut(&tkey) {
+                    note_ready(&mut template.epoch, &mut template.tex_only, &mut template.ready, list, tex_only, (reader, depth));
+                }
+                (tex_only, depth)
+            }
+        };
+        self.fresh_tables.insert(
+            key,
+            FreshTable {
+                first,
+                orig_table: table,
+                tex_mask,
+                epoch: if once { ready_epoch(list, tex_only) } else { 0 },
+                tex_only,
+                ready: if once { vec![(reader, depth)] } else { Vec::new() },
+            },
+        );
+        TEMPLATE_TABLES[0].fetch_add(1, Ordering::Relaxed);
+        Some(first)
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -5451,7 +5657,168 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// Whether what the readers read of it is texture views alone, so that
+    /// `epoch` is [`HostList::tex_epoch`]'s ([`ready_epoch`]): title buffer
+    /// copies and steps of ours in the list between two draws leave such a
+    /// table ready.
+    tex_only: bool,
+    ready: Vec<(Reader, bool)>,
+}
+
+/// The list's epoch a fresh table's readiness is judged by: of texture reads
+/// alone if `tex_only`, else of everything.
+fn ready_epoch(list: &HostList, tex_only: bool) -> u64 {
+    if tex_only { list.tex_epoch() } else { list.epoch() }
+}
+
+/// Who reads a fresh table, and as what ([`State::tables`]): the stage's
+/// table plan and how many direct entries it has, whether it stores, the
+/// depth target it tests.
+type Reader = (usize, usize, bool, usize);
+
+/// `reader` found a fresh table (or a template's slots) brought up to date,
+/// and whether that read the tested depth target: noted at the list's
+/// epoch now, of texture reads alone if `tex_only`. Readers noted at
+/// another epoch, or of the other kind, are forgotten.
+fn note_ready(
+    epoch: &mut u64,
+    kind: &mut bool,
+    ready: &mut Vec<(Reader, bool)>,
+    list: &HostList,
+    tex_only: bool,
+    now: (Reader, bool),
+) {
+    let at = ready_epoch(list, tex_only);
+    if *epoch != at || *kind != tex_only {
+        *epoch = at;
+        *kind = tex_only;
+        ready.clear();
+    }
+    if ready.len() < 16 {
+        ready.push(now);
+    }
+}
+
+/// The key of a [`TemplateTable`]: host heap id, slot count, and a 128-bit
+/// hash of where the constant buffers are (`cbv_mask`) and of the records
+/// `words` of the other slots (the constant buffers' own are left out).
+fn template_key(heap: u64, n: u32, cbv_mask: u64, words: &[[u32; 3]]) -> (u64, u32, u64, u64) {
+    let mut h = RecordHash::default();
+    h.add([u32::MAX, cbv_mask as u32, (cbv_mask >> 32) as u32]);
+    for (k, &w) in words.iter().enumerate() {
+        let constant = k < 64 && (cbv_mask >> k) & 1 != 0;
+        h.add(if constant { [u32::MAX, k as u32, u32::MAX] } else { w });
+    }
+    (heap, n, h.0, h.1)
+}
+
+/// Makes dynamic slot `index` of `host` (the host heap of the title's `heap`)
+/// the title's constant buffer of `size` bytes at `address`: read where it
+/// is if title memory is in place (renderer port 5), else copied to upload
+/// memory of the list's when it is submitted ([`HostList::defer_constants`]);
+/// a null view if there is no room.
+fn table_constant(
+    list: &HostList,
+    heap: &'static crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    address: u64,
+    size: u32,
+) {
+    // Renderer port 5: title memory in place is the card's to read where
+    // it is; nothing is copied.
+    if crate::port_cbv::in_place_on() {
+        match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+            Some(shadow) => {
+                if host.constant_raw_at(
+                    list,
+                    index,
+                    &shadow.buffer,
+                    shadow.gpu(address),
+                    shadow.offset(address),
+                    shadow.width(),
+                    size,
+                ) {
+                    crate::port_cbv::in_place(size);
+                    return;
+                }
+                crate::port_cbv::copied(false);
+            }
+            None => crate::port_cbv::copied(true),
+        }
+    }
+    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+        host.make_null_for(list, index);
+        return;
+    };
+    let slot = (std::ptr::from_ref(heap) as usize, index);
+    list.defer_constants(to, address as *const u8, size as usize, slot);
+    host.constant_at_for(list, index, &buffer, gpu, size);
+}
+
+/// What a draw reads through the fresh table at `table`, but its constant
+/// buffers, brought up to date in the list ([`readable`]) as when the table
+/// was made; with `staged_title` (the title's first slot of a table staged
+/// for the texture pass) the textures read are mirrored there. Whether all
+/// of it was texture views read as such ([`FreshTable`]'s `tex_only`).
+fn reread(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    entries: &[UsedResource],
+    table: u64,
+    staged_title: Option<u32>,
+) -> bool {
+    let mut tex_only = true;
+    crate::descriptor::host::with_list_views_ref(|views| {
+        for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            if let Some(views) = views
+                && let Some(words) = crate::descriptor::record_at(handle)
+                && let Some(resolved) = views.buffer(words)
+            {
+                tex_only = false;
+                readable_buffer(list, u.kind, resolved);
+                continue;
+            }
+            if let Some(view) = crate::descriptor::view(handle) {
+                let texture = crate::descriptor::host::is_texture_view(&view);
+                tex_only &= texture && u.kind == ResourceType::Srv;
+                readable(list, u.kind, &view);
+                if let Some(title) = staged_title
+                    && texture
+                {
+                    let k = u.table_offset_dwords / 8;
+                    host.texture_slot_tabled(title + k, true);
+                    host.mirror_after(list, title + k, handle);
+                }
+            }
+        }
+    });
+    tex_only
+}
+
+/// A fresh table's slots other than its constant buffers, as the list's
+/// descriptor cache made them ([`crate::descriptor::host::ListViews`]),
+/// kept for the next table with the same such slots and other constant
+/// buffers (`VICTORY_DESC_TEMPLATE`, on by default): most draws of the
+/// world change one constant buffer (the object's transform) and keep their
+/// textures, so each missed [`FreshTable`]. Valid in this recording of the
+/// list, on this thread's cache as it was then (`views`, its generation:
+/// a reset or a fill-up of the cache makes another), and while no texture's
+/// view was remade (`tex_views`).
+struct TemplateTable {
+    recording: u64,
+    views: u64,
+    tex_views: u64,
+    /// The constant buffers' slots (`k < 64`), made for each table.
+    cbv_mask: u64,
+    slots: Vec<crate::descriptor::host::TemplateSlot>,
+    /// As [`FreshTable`]'s.
+    orig_table: u64,
+    tex_mask: u64,
+    epoch: u64,
+    tex_only: bool,
+    ready: Vec<(Reader, bool)>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5855,7 +6222,40 @@ mod tests {
 
 #[cfg(test)]
 mod record_hash_tests {
-    use super::{Few, RecordHash};
+    use super::{Few, RecordHash, template_key};
+
+    /// A template's key leaves its constant buffers' records out, and only
+    /// those: tables that differ in a constant buffer share it, tables that
+    /// differ in another slot, in where the constant buffers are, in their
+    /// heap or in their size do not.
+    #[test]
+    fn a_template_is_keyed_by_all_but_its_constant_buffers() {
+        let table = |transform: u32, texture: u32| [[1, transform, 7], [1, texture, 9], [1, 40, 9], [0, 0, 0]];
+        let key = |mask: u64, words: &[[u32; 3]]| template_key(5, words.len() as u32, mask, words);
+        // Slot 0 is the object's transform.
+        assert_eq!(key(1, &table(100, 20)), key(1, &table(101, 20)));
+        assert_eq!(key(1, &table(100, 20)), key(1, &table(u32::MAX, 20)));
+        assert_ne!(key(1, &table(100, 20)), key(1, &table(100, 21)));
+        // Constant buffers elsewhere, or none.
+        assert_ne!(key(1, &table(100, 20)), key(2, &table(100, 20)));
+        assert_ne!(key(1, &table(100, 20)), key(0, &table(100, 20)));
+        assert_ne!(key(0, &table(100, 20)), key(0, &table(101, 20)));
+        // Another heap, another size.
+        assert_ne!(key(1, &table(100, 20)), template_key(6, 4, 1, &table(100, 20)));
+        assert_ne!(key(1, &table(100, 20)), key(1, &table(100, 20)[..3]));
+        // A record that is what stands for a constant buffer elsewhere.
+        let mut odd = table(100, 20);
+        odd[1] = [u32::MAX, 0, u32::MAX];
+        assert_ne!(key(1, &table(100, 20)), key(1, &odd));
+        // Sixty-four slots, the last a constant buffer.
+        let mut big = vec![[1, 2, 3]; 64];
+        let mask = 1u64 << 63;
+        let before = key(mask, &big);
+        big[63] = [1, 9, 9];
+        assert_eq!(before, key(mask, &big));
+        big[62] = [1, 9, 9];
+        assert_ne!(before, key(mask, &big));
+    }
 
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {

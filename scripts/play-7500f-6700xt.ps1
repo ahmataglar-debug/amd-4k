@@ -300,7 +300,10 @@ $envMap = [ordered]@{
 }
 
 if ($useThin -eq '1') {
-    $envMap['VICTORY_THIN_THREADS'] = '5'
+    # 4, not 5: on the 6C/12T 7500F a fifth recording thread shares cores
+    # with the submit ('behind'), relay, heap worker and title threads
+    # (SMT contention): 143-172 ms THIN CPU/frame at 4 vs 170-259 ms at 5.
+    $envMap['VICTORY_THIN_THREADS'] = '4'
 }
 
 foreach ($k in $envMap.Keys) { Set-Item "Env:$k" $envMap[$k] }
