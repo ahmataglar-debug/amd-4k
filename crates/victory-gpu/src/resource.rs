@@ -2182,7 +2182,11 @@ pub(crate) fn let_go_idle() {
     if let Some(vram_pct_gate) = crate::livecfg::get_u64(crate::livecfg::Key::TextureSweepVramPct)
         && let Some([budget, used, ..]) = memory
         && budget > 0
-        && (u128::from(used) * 100) / u128::from(budget) < u128::from(vram_pct_gate)
+        // Never allow the sweep gate to sit at or above `room_percent() - 2`,
+        // otherwise `room()` blocks new textures while `let_go_idle()` refuses
+        // to evict old ones (deadlocking the texture queue for minutes).
+        && (u128::from(used) * 100) / u128::from(budget)
+            < u128::from(vram_pct_gate.min(room_percent().saturating_sub(2)))
     {
         return;
     }

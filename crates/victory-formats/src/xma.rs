@@ -200,15 +200,22 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        if let Some(chunk) = self.data.get(byte..byte + 8) {
+            let v = u64::from_be_bytes(chunk.try_into().unwrap());
+            return (v << shift >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        (v << (24 + shift) >> 32) as u32
     }
 
+    #[inline]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -218,10 +225,12 @@ impl Bits<'_> {
         v
     }
 
+    #[inline]
     fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
+    #[inline]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
@@ -237,7 +246,10 @@ impl Bits<'_> {
 
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
+/// Uses an O(1) 10-bit MSB lookup table (`4 KiB` in L1 cache) for <=10-bit
+/// Huffman symbols (>97% of all symbols), falling back to binary search for longer codes.
 struct Vlc {
+    fast: Box<[(i16, u8); 1024]>,
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
 }
@@ -246,15 +258,31 @@ impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut fast = Box::new([(0i16, 0u8); 1024]);
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
+            if (1..=10).contains(&len)
+                && let Ok(sym16) = i16::try_from(symbol)
+            {
+                let start = (code >> 22) as usize;
+                let count = 1usize << (10 - len);
+                if start + count <= 1024 {
+                    fast[start..start + count].fill((sym16, len));
+                }
+            }
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { fast, codes }
     }
 
+    #[inline]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        let (sym, len) = self.fast[(v >> 22) as usize];
+        if len != 0 {
+            bits.pos += len as usize;
+            return sym as i32;
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;

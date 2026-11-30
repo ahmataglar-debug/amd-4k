@@ -217,12 +217,24 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
+    // Unified global gameplay frame cap across graphics and screen PSO waits
+    // so cold-shader waves in new city districts cannot stack hundreds of ms
+    // in a single frame (`VICTORY_GAMEPLAY_PSO_FRAME_MS`, default 14 ms; 0: off).
+    static GAMEPLAY_FRAME_MS: OnceLock<u64> = OnceLock::new();
+    static GAMEPLAY_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let gameplay_cap = Duration::from_millis(*GAMEPLAY_FRAME_MS.get_or_init(|| {
+        std::env::var("VICTORY_GAMEPLAY_PSO_FRAME_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(14)
+    }));
+    let gameplay_capped = frame >= 180 && !gameplay_cap.is_zero();
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
-    let left = {
+    let mut left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
@@ -235,6 +247,27 @@ fn wait(p: &Pending, frame: u64) {
     };
     if left.is_zero() {
         return;
+    }
+    let reserved = left;
+    let mut gameplay_reserved = Duration::ZERO;
+    if gameplay_capped {
+        let mut gs = GAMEPLAY_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if gs.0 != frame {
+            *gs = (frame, Duration::ZERO);
+        }
+        let g_left = gameplay_cap.saturating_sub(gs.1);
+        if g_left.is_zero() {
+            if shared {
+                let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+                if spent.0 == frame {
+                    spent.1 = spent.1.saturating_sub(reserved);
+                }
+            }
+            return;
+        }
+        left = left.min(g_left);
+        gameplay_reserved = left;
+        gs.1 += gameplay_reserved;
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
@@ -263,10 +296,17 @@ fn wait(p: &Pending, frame: u64) {
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
             if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
+                spent.1 = spent.1.saturating_sub(reserved.saturating_sub(waited));
             } else {
                 spent.1 += waited;
             }
+        }
+    }
+    if !gameplay_reserved.is_zero() {
+        let g_waited = waited.min(gameplay_reserved);
+        let mut gs = GAMEPLAY_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if gs.0 == frame {
+            gs.1 = gs.1.saturating_sub(gameplay_reserved.saturating_sub(g_waited));
         }
     }
     #[cfg(feature = "diagnostics")]

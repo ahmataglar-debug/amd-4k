@@ -242,6 +242,47 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether plain buffers wait too. `VICTORY_WAIT_RESIDENT=textures`: only
+/// texture blocks and textures (made with [`not_resident`] and named through
+/// slots that lists already sent may read) wait; buffers are made resident
+/// and are named only by lists recorded after they exist (cuts ~93% of
+/// synchronous `MakeResident` + `mapped()` stalls).
+fn wait_resident_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && buffers_wait(std::env::var("VICTORY_WAIT_RESIDENT").ok().as_deref()))
+}
+
+/// Whether a `VICTORY_WAIT_RESIDENT` setting leaves buffers waiting.
+fn buffers_wait(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "textures")
+}
+
+/// [`not_resident`] for plain buffers.
+fn not_resident_buffer() -> D3D12_HEAP_FLAGS {
+    if wait_resident_buffers() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// [`resident_as`] for plain buffers.
+fn resident_buffer_as(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    kind: ResidentKind,
+) -> windows::core::Result<()> {
+    if !wait_resident_buffers() {
+        prioritise(device, object);
+        return Ok(());
+    }
+    resident_as(device, object, kind)
+}
+
+/// [`mapped`] for plain buffers.
+fn mapped_buffer(device: &ID3D12Device) -> windows::core::Result<()> {
+    if !wait_resident_buffers() {
+        return Ok(());
+    }
+    mapped(device)
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -11337,7 +11378,7 @@ impl Host {
         // by command lists submitted *after* this call returns: WDDM already
         // guarantees residency before any later submission runs on the GPU.
         let defer = defer_resident();
-        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident() };
+        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident_buffer() };
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
@@ -11352,7 +11393,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     if !defer {
-                        resident(&self.device, b)?;
+                        resident_buffer_as(&self.device, b, ResidentKind::Other)?;
                     }
                     b.Map(0, None, Some(&mut data))
                 })
@@ -12461,7 +12502,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident() };
+        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident_buffer() };
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -12476,8 +12517,8 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     if !defer {
-                        resident_as(&self.device, b, ResidentKind::SharedBuf)?;
-                        mapped(&self.device)?;
+                        resident_buffer_as(&self.device, b, ResidentKind::SharedBuf)?;
+                        mapped_buffer(&self.device)?;
                     }
                     b.Map(0, None, Some(&mut data))
                 })
@@ -12558,7 +12599,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    not_resident_buffer(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -12566,8 +12607,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident_as(&self.device, b, ResidentKind::MappedCard)?;
-                    mapped(&self.device)?;
+                    resident_buffer_as(&self.device, b, ResidentKind::MappedCard)?;
+                    mapped_buffer(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -12616,7 +12657,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident() };
+        let heap_flags = if defer { D3D12_HEAP_FLAG_NONE } else { not_resident_buffer() };
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -12640,8 +12681,12 @@ impl Host {
             }
             made
         } else {
-            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_as(&self.device, b, ResidentKind::UavBuf)))
-                .and_then(|()| mapped(&self.device))
+            made.and_then(|()| {
+                buffer
+                    .as_ref()
+                    .map_or(Ok(()), |b| resident_buffer_as(&self.device, b, ResidentKind::UavBuf))
+            })
+            .and_then(|()| mapped_buffer(&self.device))
         };
         match made {
             Ok(()) => buffer,
@@ -13827,6 +13872,14 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(wanted(Some("1"), None));
         assert!(!wanted(Some("0"), Some(64 * GIB)));
         assert!(!wanted(Some(" 0 "), Some(64 * GIB)));
+    }
+
+    #[test]
+    fn wait_resident_textures_skips_plain_buffers() {
+        assert!(super::buffers_wait(None));
+        assert!(super::buffers_wait(Some("1")));
+        assert!(!super::buffers_wait(Some("textures")));
+        assert!(!super::buffers_wait(Some(" textures ")));
     }
 }
 

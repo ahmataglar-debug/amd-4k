@@ -7453,7 +7453,7 @@ pub(crate) struct DescriptorCopyBatch {
 }
 
 impl DescriptorCopyBatch {
-    const CAP: usize = 64;
+    const CAP: usize = 128;
 
     pub(crate) fn new() -> Self {
         Self {

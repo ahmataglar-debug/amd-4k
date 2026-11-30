@@ -1186,12 +1186,26 @@ fn arrange(base: usize, pages: &[usize]) {
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// Whether identical physical page mappings are skipped without unmapping
+/// or taking `title_memory_remapping` (`VICTORY_MAP_SAME=0`: remap anyway).
+fn map_same_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SAME").is_none_or(|v| v != "0"))
+}
+
+static MAP_SAME: AtomicU64 = AtomicU64::new(0);
+
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    if n == 0 {
+        return address;
+    }
     let base = address as usize;
+    let span_bytes = n * PAGE;
+    let end = base + span_bytes;
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1208,23 +1222,64 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = changing_range(&physical, base, n * PAGE);
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        // Fast path: if no mapped view overlaps `[base, end)`, avoid acquiring
+        // `changing_range` and skip no-op unmap work.
+        let any_mapped = physical
+            .views
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&vb, (vl, _))| vb + *vl > base);
+        if !any_mapped {
+            return address;
+        }
+        let _changing = changing_range(&physical, base, span_bytes);
+        unmap(&mut physical, base, span_bytes);
         return address;
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    if let Some(bad_idx) = slices.iter().position(Option::is_none) {
+        let _changing = changing_range(&physical, base, span_bytes);
+        unmap(&mut physical, base, span_bytes);
+        tracing::warn!(page = pages[bad_idx], "XMemMapPhysicalPages: unknown page");
+        return std::ptr::null_mut();
+    }
+    // Fast path (`map_same_skip`): if every page in `[base, end)` is already
+    // mapped to the exact same section + page index, skip unmapping/remapping
+    // and avoid taking `changing_range` or breaking write-watch guards.
+    if map_same_skip() {
+        let all_same = (0..n).all(|k| {
+            let at = base + k * PAGE;
+            let Some(want) = slices[k].as_ref() else {
+                return false;
+            };
+            physical
+                .views
+                .range(..=at)
+                .next_back()
+                .is_some_and(|(&vb, (vl, have))| {
+                    at < vb + *vl
+                        && Arc::ptr_eq(&have.section, &want.section)
+                        && have.index + (at - vb) / PAGE == want.index
+                })
+        });
+        if all_same {
+            MAP_SAME.fetch_add(n as u64, Ordering::Relaxed);
+            return address;
+        }
+    }
+    // Until the pages are mapped again: `unmap` takes whole views away and
+    // maps what stays of them again, and a mapped view is a reservation
+    // until it is committed. A read of title memory in place must not fall
+    // into that gap (`victory_gpu::title_memory_remapping`).
+    let _changing = changing_range(&physical, base, span_bytes);
+    unmap(&mut physical, base, span_bytes);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
@@ -1256,7 +1311,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1349,7 +1404,6 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1387,7 +1441,6 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1547,9 +1600,27 @@ impl Op {
 
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
-/// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
+/// With [`PHYSICAL`] held; acquires `title_memory_remapping` only when at
+/// least one page actually changes.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    if map_same_skip() {
+        let before = ops.len();
+        ops.retain(|op| match &op.slice {
+            Some(want) => {
+                !matches!(physical.views.get(&op.at), Some((PAGE, have)) if Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
+            }
+            None => physical
+                .views
+                .range(..=op.at)
+                .next_back()
+                .is_some_and(|(&vb, (vl, _))| op.at < vb + *vl),
+        });
+        MAP_SAME.fetch_add((before - ops.len()) as u64, Ordering::Relaxed);
+        if ops.is_empty() {
+            return true;
+        }
+    }
+    let _changing = victory_gpu::title_memory_remapping();
     for op in &mut ops {
         let there = physical
             .views
@@ -1683,7 +1754,7 @@ mod pool {
     /// Runs `ops`; each with whether the host did it.
     pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
         // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
+        if ops.len() < 3 || side_by_side() <= 1 {
             return ops
                 .into_iter()
                 .map(|op| {
