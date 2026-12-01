@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Exe = Join-Path $Root 'victory.exe'
 $Ini = Join-Path $Root 'victory.ini'
-$Repo = 'eikkapine/victory-amd'
+$Repo = 'ahmataglar-debug/amd-4k'
 $GameExeName = 'game_scarlett_master.exe'
 $TitleId = '7952987A'
 $Version = if (Test-Path "$Root\version.txt") { (Get-Content "$Root\version.txt" -Raw).Trim() } else { '' }
@@ -51,7 +51,7 @@ function Get-Hardware {
 # ---------- settings ----------
 $Defaults = [ordered]@{
     GameDir = ''; Quality = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
-    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'Off'; Extra = ''
+    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Auto (newest for this card)'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'On'; CpuUnpin = 'Auto'; Extra = ''
 }
 function Load-Settings {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
@@ -121,7 +121,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # RAM: every PC gets the lean pools. The game's own memory is backed by a file on the SSD only on
     # PCs under 24 GB (less commit, at the cost of disk reads): on 32 GB it went out to disk and came
     # back while the world streamed in, frames of 200+ ms while moving.
-    if ($hw.RamGB -lt 24) { $e.VICTORY_FILE_PHYSICAL = 1 } else { $e.VICTORY_FILE_PHYSICAL = 0 }
+    if ($hw.RamGB -lt 24) { $e.VICTORY_FILE_PHYSICAL = 1 } else { $e.VICTORY_FILE_PHYSICAL = 0; $e.VICTORY_PRESSURE_PHYSICAL = 1 }
     $e.VICTORY_LIST_IDLE_MOST = 128; $e.VICTORY_LIST_IDLE_TRIM_S = 30
     $e.VICTORY_LATE_WAIT_LISTS = 128; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000
@@ -132,14 +132,20 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
     $e.VICTORY_SEND_SPARE_MB = 128; $e.VICTORY_SCRATCH_SPARE_MB = 128
-    # CPU: worker threads by core count (6-core parts keep 2 pipeline workers, the game needs the rest).
+    # CPU: worker threads by core count (6-core / 12-thread parts keep 2 pipeline workers & 4 thin threads
+    # with zero spin so the game's main threads never starve and AMD's compiler avoids TDR resets).
     $t = $hw.Threads
-    $e.VICTORY_PIPELINE_WORKERS = [math]::Max(2, [math]::Min(6, [int]($t / 4)))
-    # List translation: more threads on big CPUs (4 cannot keep up there), fewer on smaller ones.
+    $e.VICTORY_PIPELINE_WORKERS = if ($t -le 12) { 2 } else { [math]::Max(2, [math]::Min(6, [int]($t / 4))) }
+    # List translation: more threads on big CPUs (4 cannot keep up there), 4 on 6-core/12-thread CPUs.
     if ($t -ge 16) { $e.VICTORY_THIN_THREADS = 8; $e.VICTORY_LAND_THREADS = 4 }
-    elseif ($t -ge 12) { $e.VICTORY_THIN_THREADS = 6 }
-    if ($t -lt 12) { $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_JOIN_PARTS = 12 }
-    if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1 }
+    elseif ($t -le 12) {
+        $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_WIDE_SPIN = 0
+        $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1; $e.VICTORY_BURY_LAG = 12
+        if ($t -lt 12) { $e.VICTORY_JOIN_PARTS = 12 }
+    }
+    $e.VICTORY_GAMEPLAY_PSO_FRAME_MS = 14
+    $unpin = ($s.CpuUnpin -eq 'On') -or ($s.CpuUnpin -eq 'Auto' -and $t -le 12)
+    $e.VICTORY_STAGE3_UNPIN_AFFINITY = if ($unpin) { 1 } else { 0 }
 
     # Console profile: Series X (less flicker, fuller LODs) needs 32 GB RAM and a 16 GB card;
     # Series S makes the title itself use less memory (16 GB RAM PCs).
@@ -492,9 +498,11 @@ Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
 Add-Row 'Performance mode' 'Performance' @('Off', 'On')
 Add-Row 'Compile shaders first' 'Precompile' @('On', 'Off')
 
-$skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '458,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
+$skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '220,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
 $tips.SetToolTip($skipIntro, 'Fast-forwards startup videos before gameplay. In-game cutscenes are unaffected.')
-$f.Controls.Add($skipIntro); $y += 36
+$cpuUnpin = New-Object Windows.Forms.CheckBox -Property @{ Text = '6-core CPU affinity unpin'; Location = "250,$y"; Size = '230,26'; ForeColor = $Text; Checked = (($s.CpuUnpin -eq 'On') -or ($s.CpuUnpin -eq 'Auto' -and $hw.Threads -le 12)) }
+$tips.SetToolTip($cpuUnpin, 'Virtualizes console 8-core thread pinning so Windows spreads threads across all 6C/12T cores without SMT collisions.')
+$f.Controls.AddRange(@($skipIntro, $cpuUnpin)); $y += 36
 
 $gl = New-Object Windows.Forms.Label -Property @{ Text = 'Game folder'; Location = "22,$($y + 3)"; Size = '150,24' }
 $gt = New-Object Windows.Forms.TextBox -Property @{ Text = $s.GameDir; Location = "180,$y"; Size = '230,26'; BackColor = $Panel; ForeColor = $Text; BorderStyle = 'FixedSingle' }
@@ -511,6 +519,7 @@ $f.Controls.Add($tierl); $y += 30
 function Read-Form {
     foreach ($k in $boxes.Keys) { $s[$k] = [string]$boxes[$k].SelectedItem }
     $s.SkipIntro = if ($skipIntro.Checked) { 'On' } else { 'Off' }
+    $s.CpuUnpin = if ($cpuUnpin.Checked) { 'On' } else { 'Off' }
     $s.GameDir = $gt.Text.Trim(); $s.Extra = $xt.Text.Trim()
 }
 function Show-Tier {

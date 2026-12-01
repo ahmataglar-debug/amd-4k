@@ -273,7 +273,11 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    let n_voices = counts[4] as usize;
+    xma.voices = (0..n_voices).map(|_| Mutex::new(None)).collect();
+    xma.enabled = (0..n_voices.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     S_OK
 }
 
@@ -357,12 +361,16 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Atomic bitset of enabled voice indices so the 500 Hz `THREAD_PRIORITY_HIGHEST`
+    /// pump skips disabled voices in O(enabled) without locking 1,024+ `None` slots.
+    enabled: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        enabled: Vec::new(),
     };
 }
 
@@ -439,6 +447,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if let Some(word) = self.enabled.get((index as usize) >> 6) {
+            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +458,14 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut guard = lock(&self.voices[index as usize]);
+        let Some(voice) = guard.take() else {
             return;
         };
+        if let Some(word) = self.enabled.get((index as usize) >> 6) {
+            word.fetch_and(!(1u64 << (index & 63)), std::sync::atomic::Ordering::Release);
+        }
+        drop(guard);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,12 +512,27 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
+        let refill_on = xma_refill();
+        for (wi, word_atom) in self.enabled.iter().enumerate() {
+            let mut bits = word_atom.load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                let index = (wi as u32) * 64 + b;
+                let Some(context) = self.context(index) else {
+                    continue;
+                };
+                // Skip mutex acquisition when the output ring is already full.
+                if context.field(1, 31, 1) == 0 {
+                    continue;
+                }
+                if let Some(voice) = &mut *lock(&self.voices[index as usize]) {
+                    if voice.ended && !refill_on && voice.pcm.is_empty() {
+                        continue;
+                    }
+                    pump(context, voice);
+                    active += 1;
+                }
             }
         }
         let took = start.elapsed();
