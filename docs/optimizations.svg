@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="VIctory AMD-4K Optimization Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0e0f14"/>
+      <stop offset="100%" stop-color="#17121a"/>
+    </linearGradient>
+    <linearGradient id="redAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e03131"/>
+      <stop offset="100%" stop-color="#ff6b6b"/>
+    </linearGradient>
+    <linearGradient id="amberAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f08c00"/>
+      <stop offset="100%" stop-color="#fcc419"/>
+    </linearGradient>
+    <linearGradient id="cyanAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1098ad"/>
+      <stop offset="100%" stop-color="#3bc9db"/>
+    </linearGradient>
+    <linearGradient id="violetAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7048e8"/>
+      <stop offset="100%" stop-color="#b197fc"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1120" height="340" rx="16" fill="url(#bg)" stroke="#2b2d38" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="44" fill="#ffffff" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" font-weight="700">
+    VIctory AMD-4K Optimization Stack
+  </text>
+  <text x="36" y="66" fill="#9ca3af" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13">
+    Built on eikkapine/victory-amd + Custom 6-Core Ryzen (Zen 4) &amp; 12 GB Radeon RX 6700 XT Tuning
+  </text>
+
+  <!-- Card 1: CPU & Scheduler -->
+  <g transform="translate(36, 92)">
+    <rect width="244" height="214" rx="12" fill="#161822" stroke="#2f3241" stroke-width="1.2"/>
+    <rect width="244" height="4" rx="2" fill="url(#redAccent)"/>
+    <text x="18" y="34" fill="#ff6b6b" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">CPU &amp; SCHEDULER</text>
+    <text x="18" y="60" fill="#f3f4f6" font-family="Segoe UI, Inter, sans-serif" font-size="15" font-weight="700">6-Core Affinity Unpin</text>
+    <text x="18" y="84" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">Virtualizes console 8-core</text>
+    <text x="18" y="101" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">thread pinning across 6C/12T</text>
+    <text x="18" y="128" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• THIN_THREADS = 4</text>
+    <text x="18" y="148" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• WIDE_SPIN = 0</text>
+    <text x="18" y="168" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• PIPELINE_WORKERS = 2</text>
+    <text x="18" y="194" fill="#ff8787" font-family="Consolas, monospace" font-size="11">-C target-cpu=znver4</text>
+  </g>
+
+  <!-- Card 2: Audio & HLE -->
+  <g transform="translate(304, 92)">
+    <rect width="244" height="214" rx="12" fill="#161822" stroke="#2f3241" stroke-width="1.2"/>
+    <rect width="244" height="4" rx="2" fill="url(#amberAccent)"/>
+    <text x="18" y="34" fill="#fcc419" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">AUDIO &amp; HLE</text>
+    <text x="18" y="60" fill="#f3f4f6" font-family="Segoe UI, Inter, sans-serif" font-size="15" font-weight="700">O(1) XMA + Bitset Pump</text>
+    <text x="18" y="84" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">4 KiB L1 10-bit Huffman LUT</text>
+    <text x="18" y="101" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">for &gt;97% of XMA symbols</text>
+    <text x="18" y="128" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• Fast 8-byte peek32()</text>
+    <text x="18" y="148" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• O(enabled) AtomicU64</text>
+    <text x="18" y="168" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• Skips 1024+ idle locks</text>
+    <text x="18" y="194" fill="#ffd43b" font-family="Consolas, monospace" font-size="11">500 Hz mixer overhead cut</text>
+  </g>
+
+  <!-- Card 3: GPU & Stutter -->
+  <g transform="translate(572, 92)">
+    <rect width="244" height="214" rx="12" fill="#161822" stroke="#2f3241" stroke-width="1.2"/>
+    <rect width="244" height="4" rx="2" fill="url(#cyanAccent)"/>
+    <text x="18" y="34" fill="#3bc9db" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">GPU &amp; FRAME PACING</text>
+    <text x="18" y="60" fill="#f3f4f6" font-family="Segoe UI, Inter, sans-serif" font-size="15" font-weight="700">14 ms PSO Cap + VRAM</text>
+    <text x="18" y="84" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">Caps gameplay graphics/screen</text>
+    <text x="18" y="101" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">PSO waits during driving</text>
+    <text x="18" y="128" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• GAMEPLAY_PSO_MS = 14</text>
+    <text x="18" y="148" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• PRESSURE_PHYSICAL = 1</text>
+    <text x="18" y="168" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• BURY_LAG = 12 (12GB)</text>
+    <text x="18" y="194" fill="#66d9e8" font-family="Consolas, monospace" font-size="11">Updated AMD DXIL shaders</text>
+  </g>
+
+  <!-- Card 4: GUI & FSR FG -->
+  <g transform="translate(840, 92)">
+    <rect width="244" height="214" rx="12" fill="#161822" stroke="#2f3241" stroke-width="1.2"/>
+    <rect width="244" height="4" rx="2" fill="url(#violetAccent)"/>
+    <text x="18" y="34" fill="#b197fc" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">LAUNCHER &amp; UPSCALING</text>
+    <text x="18" y="60" fill="#f3f4f6" font-family="Segoe UI, Inter, sans-serif" font-size="15" font-weight="700">WinForms GUI + FSR FG</text>
+    <text x="18" y="84" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">One-click GUI launcher with</text>
+    <text x="18" y="101" fill="#9ca3af" font-family="Segoe UI, Inter, sans-serif" font-size="12">auto hardware detection</text>
+    <text x="18" y="128" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• FSR 3.1.6 + FSR 3.1.7 FG</text>
+    <text x="18" y="148" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• Borderless + Skip Intro</text>
+    <text x="18" y="168" fill="#d1d5db" font-family="Consolas, monospace" font-size="11">• Warm / Fix Shaders</text>
+    <text x="18" y="194" fill="#d0bfff" font-family="Consolas, monospace" font-size="11">1-Click 6-Core Unpin UI</text>
+  </g>
+</svg>
