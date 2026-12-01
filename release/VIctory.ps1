@@ -143,17 +143,14 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
     $e.VICTORY_SEND_SPARE_MB = 128; $e.VICTORY_SCRATCH_SPARE_MB = 128
-    # CPU: worker threads by core count (6-core / 12-thread parts keep 2 pipeline workers & 4 thin threads
-    # with zero spin so the game's main threads never starve and AMD's compiler avoids TDR resets).
+    # CPU: keep 2 pipeline workers on 6-core/12-thread CPUs (prevents AMD compiler TDR resets),
+    # while keeping 6 thin + 3 land threads + light 50 us spin so the GPU stays fed (~5 ms idle vs ~13 ms).
     $t = $hw.Threads
     $e.VICTORY_PIPELINE_WORKERS = if ($t -le 12) { 2 } else { [math]::Max(2, [math]::Min(6, [int]($t / 4))) }
-    # List translation: more threads on big CPUs (4 cannot keep up there), 4 on 6-core/12-thread CPUs.
     if ($t -ge 16) { $e.VICTORY_THIN_THREADS = 8; $e.VICTORY_LAND_THREADS = 4 }
-    elseif ($t -le 12) {
-        $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_WIDE_SPIN = 0
-        $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1; $e.VICTORY_BURY_LAG = 12
-        if ($t -lt 12) { $e.VICTORY_JOIN_PARTS = 12 }
-    }
+    elseif ($t -ge 12) { $e.VICTORY_THIN_THREADS = 6; $e.VICTORY_LAND_THREADS = 3; $e.VICTORY_WIDE_SPIN = 50 }
+    else { $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_JOIN_PARTS = 12; $e.VICTORY_WIDE_SPIN = 0 }
+    if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1 }
     $e.VICTORY_GAMEPLAY_PSO_FRAME_MS = 14
     $unpin = ($s.CpuUnpin -eq 'On') -or ($s.CpuUnpin -eq 'Auto' -and $t -le 12)
     $e.VICTORY_STAGE3_UNPIN_AFFINITY = if ($unpin) { 1 } else { 0 }
@@ -198,9 +195,10 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         $res = "$natural $cp"
     }
 
-    # Upscaler: FSR 4 (RDNA4 / RX 9000) or FSR 3.1 (any card) at the chosen quality; Off = the game's own.
+    # Upscaler: FSR 4 on RDNA4 (RX 9000 native FP8 WMMA), FSR 3.1 on RDNA2/3 (RX 6000/7000).
+    # INT8 FSR 4 on RDNA2 costs ~15-25 ms/frame on GPU and nearly halves native FPS, worsening FG ghosting.
     $up = ($s.Upscaler -replace ' \(.*$', '')
-    if ($up -eq 'Auto') { $up = if ($hw.Gen -in 'RDNA4', 'RDNA3', 'RDNA2') { 'FSR 4' } else { 'FSR 3' } }
+    if ($up -eq 'Auto') { $up = if ($hw.Gen -eq 'RDNA4') { 'FSR 4' } else { 'FSR 3' } }
     # FSR 4: RX 9000 always; RX 7000 / RX 6000 with a 2026 driver (AMD's INT8 FSR 4.1). The runtime asks the
     # driver and falls back to FSR 3.1 by itself when the card is not offered FSR 4 (said in the log).
     if ($up -eq 'FSR 4' -and $hw.Gen -notin 'RDNA4', 'RDNA3', 'RDNA2') { $up = 'FSR 3' }
@@ -226,7 +224,10 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     switch ($s.FrameRate) {
         'Locked 30'              { $e.VICTORY_FRAME_INTERVAL_MS = 33.333; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
         'Locked 30 + Frame Gen'  { $e.VICTORY_FRAME_INTERVAL_MS = 33.333; $e.VICTORY_FIDELITYFX_FRAMEGEN = 1; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
+        'Locked 40'              { $e.VICTORY_FRAME_INTERVAL_MS = 25.000; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
+        'Locked 60'              { $e.VICTORY_FRAME_INTERVAL_MS = 16.667; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
         'Uncapped (unstable)'    { $e.VICTORY_FRAME_INTERVAL_MS = 16.667; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
+        'Uncapped (0 ms)'        { $e.VICTORY_FRAME_INTERVAL_MS = 0; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
     }
     $e.VICTORY_FIDELITYFX_FRAMEGEN = switch ($fg) { 'FSR 3 FG' { 1 } 'FSR 4 FG' { 4 } default { 0 } }
     switch ($s.RayTracing) { 'Software' { $e.VICTORY_BVH_BUILDER = 1 } }
@@ -496,7 +497,7 @@ Add-Row 'Quality' 'Quality' @('Auto', 'High', 'Medium', 'Low')
 Add-Row 'Resolution' 'Resolution' @('Auto', '1080p', '1440p', '4K')
 Add-Row 'Console profile' 'Console' @('Auto', 'Series S', 'Series X (heavier)')
 if ($s.Console -like 'Series X*') { $boxes.Console.SelectedItem = 'Series X (heavier)' }
-Add-Row 'Frame rate' 'FrameRate' @('Locked 30', 'Uncapped (unstable)')
+Add-Row 'Frame rate' 'FrameRate' @('Locked 30', 'Locked 40', 'Locked 60', 'Uncapped (0 ms)')
 if ($s.Upscaler -like 'FSR 4*') { $s.Upscaler = 'FSR 4' }
 Add-Row 'Upscaler' 'Upscaler' @('Auto', 'FSR 4', 'FSR 3', 'Off')
 Add-Row 'Upscale quality' 'UpscaleQuality' @('Performance', 'Balanced', 'Quality')
