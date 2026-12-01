@@ -16,6 +16,12 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+/victory.ini
+/version.txt
+/D3D12/
+/fidelityfx/
+/logs/
+/ultrawide/
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
